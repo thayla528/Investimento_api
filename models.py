@@ -1,13 +1,11 @@
-from sqlalchemy import create_engine, ForeignKey, select, Numeric, Text
+from sqlalchemy import (
+    create_engine, ForeignKey, select, Numeric, Text,
+    Column, Integer, String, DateTime, UniqueConstraint, Boolean
+)
 from sqlalchemy.orm import relationship, sessionmaker, scoped_session, declarative_base
 from sqlalchemy.sql import func
 
 from werkzeug.security import generate_password_hash, check_password_hash
-
-from sqlalchemy import Column, Integer, String, DateTime
-
-from sqlalchemy import Column, Integer, String, Numeric, Text, DateTime, ForeignKey, UniqueConstraint, func
-
 
 # INICIAR CONEXÃO COM O BANCO DE DADOS
 
@@ -35,6 +33,8 @@ class Usuario(Base):
     status = Column(String(100), nullable=True)
     biografia = Column(String(255), nullable=True)
 
+    email_verificado = Column(Boolean, nullable=False, default=False)
+
     def set_senha_hash(self, senha):
         self.senha_hash = generate_password_hash(senha)
 
@@ -49,11 +49,19 @@ class Usuario(Base):
             "perfil": self.perfil,
             "data_cadastro": self.data_cadastro.strftime("%d/%m/%Y %H:%M:%S") if self.data_cadastro else None,
             "cpf": self.cpf,
-            "last_login": self.last_login,
+            "last_login": self.last_login.strftime("%d/%m/%Y %H:%M:%S") if self.last_login else None,
             "foto_perfil": self.foto_perfil,
             "status": self.status,
             "biografia": self.biografia,
             "telefone": self.telefone
+        }
+
+    def serialize_public(self):
+        return {
+            "id_usuario": self.id_usuario,
+            "nome": self.nome,
+            "foto_perfil": self.foto_perfil,
+            "biografia": self.biografia
         }
 
 
@@ -431,7 +439,8 @@ def inicializar_banco():
             telefone='18991878560',
             perfil='admin',
             status='ATIVO',
-            biografia='Administrador do sistema.'
+            biografia='Administrador do sistema.',
+            email_verificado=True
         )
 
         admin.set_senha_hash('@admin123')

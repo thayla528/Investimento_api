@@ -9,6 +9,10 @@ from datetime import datetime
 # Adicione o 'select' aqui junto com os outros imports do SQLAlchemy
 from sqlalchemy import select
 
+
+
+
+
 import secrets # Biblioteca nativa e segura do Python
 
 
@@ -31,10 +35,28 @@ from models import db_session, Usuario, Empresa, Usuario_empresa, Investimento_a
 load_dotenv()
 
 
+
+# Carregar variáveis de ambiente
+load_dotenv()
+
 app = Flask(__name__)
-# definir a senha, em produção colocar em local seguro
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'Grafica_EPA')
+
+# Chaves secretas
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY')
+
+# Configurações do token JWT
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(minutes=30)
+app.config['JWT_TOKEN_LOCATION'] = ['headers']
+app.config['JWT_HEADER_NAME'] = 'Authorization'
+app.config['JWT_HEADER_TYPE'] = 'Bearer'
+
+# Verificar se as chaves foram configuradas
+if not app.config['SECRET_KEY'] or not app.config['JWT_SECRET_KEY']:
+    raise RuntimeError("SECRET_KEY e JWT_SECRET_KEY devem estar configuradas no arquivo .env")
+
 jwt = JWTManager(app)
+
 
 DESVIAR_PROXY = {"http": None, "https": None}
 
@@ -85,180 +107,277 @@ def principal():
     return jsonify(dados), 200
 
 
+
 @app.route('/login', methods=['POST'])
 def login():
     try:
-        dados_entrada= request.get_json()
+        dados_entrada = request.get_json(silent=True)
+
         if not dados_entrada:
             return jsonify({"msg": "JSON inválido"}), 400
-        email = dados_entrada.get("email")
 
-        if not email:
-            return jsonify({"msg": "Email é obrigatório"}), 400
+        email = dados_entrada.get("email")
         senha = dados_entrada.get("senha")
 
-        if not senha:
-            return jsonify({"msg": "Senha é obrigatória"}), 400
-        sql = select(Usuario).where(Usuario.email == email)
-        usuario_existente = db_session.execute(sql).scalar()
-        if not usuario_existente:
-            return jsonify({"msg": "Email não cadastrado"}), 401
-        if usuario_existente and usuario_existente.check_password_hash(senha):
-        # criação e configurar token
-            acess_token = create_access_token(
-                identity=str(usuario_existente.id_usuario),
-                additional_claims={
-                    "id_usuario": str(usuario_existente.id_usuario),
-                    "nome": usuario_existente.nome,
-                    "token_criado_em": str(datetime.now())
-                },
-                expires_delta=timedelta(minutes=30
-            )
-            )
-            dados={
-                "access_token": acess_token
-            }
-            return jsonify(dados), 200
-        dados = {
-            "msg":"Crencenciais invalidas"
-        }
-        return jsonify(dados), 401
+        if not email or not senha:
+            return jsonify({
+                "msg": "Email e senha são obrigatórios"
+            }), 400
 
-    except Exception as e:
-        print("Erro login:", e)
-        dados = {
-            "msg": "Erro ao logar"
-        }
-        return jsonify(dados), 400
+        email = email.strip().lower()
+
+        sql = select(Usuario).where(
+            Usuario.email == email
+        )
+
+        usuario_existente = db_session.execute(
+            sql
+        ).scalar_one_or_none()
+
+        if not usuario_existente:
+            return jsonify({
+                "msg": "Credenciais inválidas"
+            }), 401
+
+        if not usuario_existente.check_password_hash(senha):
+            return jsonify({
+                "msg": "Credenciais inválidas"
+            }), 401
+
+        if not usuario_existente.email_verificado:
+            return jsonify({
+                "msg": "Confirme seu e-mail antes de acessar sua conta"
+            }), 403
+
+        acess_token = create_access_token(
+            identity=str(usuario_existente.id_usuario)
+        )
+
+        return jsonify({
+            "access_token": acess_token,
+            "token_type": "Bearer"
+        }), 200
+
+    except Exception:
+        app.logger.exception("Erro interno durante o login")
+
+        return jsonify({
+            "msg": "Erro interno ao realizar login"
+        }), 500
+
+    finally:
+        db_session.remove()
+
+
+
+
 
 
 @app.route('/usuarios', methods=['POST'])
 def cadastro():
-    print("def_user_post")
-    dados = request.get_json(silent=True)
-
-    if not dados:
-        return jsonify({"msg": "JSON inválido"}), 400
-
-    nome = dados.get('nome')
-    email = dados.get('email')
-    cpf = dados.get('cpf')
-    senha = dados.get('senha')
-    telefone = dados.get('telefone')
-
-    if not nome or not email or not senha or not cpf or not telefone:
-        dados = {
-            "msg": "Email, usuário, senha, CPF e telefone são obrigatórios"
-        }
-        return jsonify(dados), 400
-
     try:
-        user_check = select(Usuario).where(Usuario.email == email)
-        usuario_existente = db_session.execute(user_check).scalar()
+        dados = request.get_json(silent=True)
 
-        if usuario_existente:
-            dados = {"msg": "Usuário já existe"}
-            return jsonify(dados), 409
+        if not dados:
+            return jsonify({"msg": "JSON inválido"}), 400
 
-        novo_usuario = Usuario(nome=nome, email=email, cpf=cpf, telefone=telefone)
-        novo_usuario.set_senha_hash(senha)
-        db_session.add(novo_usuario)
-        db_session.commit()
+        nome = dados.get('nome')
+        email = dados.get('email')
+        cpf = dados.get('cpf')
+        senha = dados.get('senha')
+        telefone = dados.get('telefone')
 
-        dados = {
-            "msg": "Usuário criado com sucesso",
-            "user_id": novo_usuario.id_usuario
-        }
-        return jsonify(dados), 201
-    except Exception as e:
-        db_session.rollback()
-        print("erro500: ", e)
-        dados = {
-            "msg": f"Erro ao registrar usuário: {str(e)}"
-        }
-        return jsonify(dados), 500
+        if not nome or not email or not senha or not cpf or not telefone:
+            return jsonify({
+                "msg": "Email, nome, senha, CPF e telefone são obrigatórios"
+            }), 400
+
+        nome = str(nome).strip()
+        email = str(email).strip().lower()
+        cpf = str(cpf).strip()
+        telefone = str(telefone).strip()
+
+        if len(senha) < 8:
+            return jsonify({
+                "msg": "A senha deve ter pelo menos 8 caracteres"
+            }), 400
+
+        if len(nome) > 100 or len(email) > 100:
+            return jsonify({
+                "msg": "Nome ou email excede o limite permitido"
+            }), 400
+
+        try:
+            user_check = select(Usuario).where(
+                Usuario.email == email
+            )
+
+            usuario_existente = db_session.execute(
+                user_check
+            ).scalar_one_or_none()
+
+            if usuario_existente:
+                return jsonify({"msg": "Email já cadastrado"}), 409
+
+            cpf_check = select(Usuario).where(
+                Usuario.cpf == cpf
+            )
+
+            cpf_existente = db_session.execute(
+                cpf_check
+            ).scalar_one_or_none()
+
+            if cpf_existente:
+                return jsonify({"msg": "CPF já cadastrado"}), 409
+
+            novo_usuario = Usuario(
+                nome=nome,
+                email=email,
+                cpf=cpf,
+                telefone=telefone,
+                email_verificado=False,
+                perfil='usuario',
+                status='PENDENTE'
+            )
+
+            novo_usuario.set_senha_hash(senha)
+
+            db_session.add(novo_usuario)
+            db_session.commit()
+
+            return jsonify({
+                "msg": "Cadastro iniciado. Confirme seu email para ativar a conta.",
+                "user_id": novo_usuario.id_usuario,
+                "email_verificado": novo_usuario.email_verificado
+            }), 201
+
+        except Exception:
+            db_session.rollback()
+            raise
+
+    except Exception:
+        app.logger.exception("Erro ao registrar usuário")
+
+        return jsonify({
+            "msg": "Erro interno ao registrar usuário"
+        }), 500
+
+    finally:
+        db_session.remove()
+
+
 
 
 @app.route('/usuarios', methods=['GET'])
 @jwt_required()
 @admin_required
 def listar_usuarios():
-    print("def_user_get")
     try:
         stmt = select(Usuario)
         users_result = db_session.execute(stmt).scalars().all()
-        for usuario in users_result:
-            print("asd: ", usuario.serialize())
+
         users_result = [user.serialize() for user in users_result]
-        return jsonify(users_result)
+
+        return jsonify(users_result), 200
+
     except Exception as e:
-        print("listaUserErro:", str(e))
+        db_session.rollback()
+        print("Erro ao listar usuários:", e)
+
         dados = {
             "msg": "Erro ao listar usuários"
         }
+
         return jsonify(dados), 500
 
-@app.route('/usuarios/<id>', methods=['PUT'])
+
+
+@app.route('/usuarios/<int:id>', methods=['PUT'])
 @jwt_required()
 def atualizar_usuario(id):
-    # --- 1. IDENTIFICAÇÃO E AUTORIZAÇÃO ---
+    # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
     usuario_logado = get_jwt_identity()
 
-
     if str(usuario_logado) != str(id):
-        dados = {"msg": "Acesso negado. Você só pode atualizar o seu próprio perfil."}
-        return jsonify(dados), 403
+        return jsonify({
+            "msg": "Acesso negado. Você só pode atualizar o seu próprio perfil."
+        }), 403
 
-    # --- 2. RECEBENDO OS DADOS (Com silent=True) ---
+    # 2. RECEBENDO OS DADOS
     data = request.get_json(silent=True)
-    if not data:
+
+    if not isinstance(data, dict) or not data:
         return jsonify({"msg": "JSON inválido"}), 400
 
     try:
-        # --- 3. BUSCA DO USUÁRIO NO BANCO ---
+        # 3. BUSCA DO USUÁRIO
         usuario = db_session.get(Usuario, id)
 
         if usuario is None:
             return jsonify({"msg": "Usuário não encontrado."}), 404
 
+        # 4. VALIDAR OS DADOS ANTES DE ALTERAR
+
+        nome_novo = None
+        email_novo = None
+        senha_nova = None
 
         if 'nome' in data:
-            nome_novo = str(data.get('nome')).strip()
-            if nome_novo:
-                usuario.nome = nome_novo
+            nome_novo = str(data.get('nome') or '').strip()
 
-        # Troca de Senha
-        if 'senha' in data:
-            senha_nova = str(data.get('senha')).strip()
-            if len(senha_nova) >= 8:
-                usuario.set_senha_hash(senha_nova)
-            else:
-                return jsonify({"msg": "A senha deve ter pelo menos 8 caracteres."}), 400
+            if not nome_novo:
+                return jsonify({"msg": "O nome não pode ficar vazio."}), 400
 
-        # A REGRA DO E-MAIL (Evitar duplicidade)
         if 'email' in data:
-            email_novo = str(data.get('email')).strip()
+            email_novo = str(data.get('email') or '').strip().lower()
 
-            # Só faz a checagem no banco se ele REALMENTE estiver tentando mudar o e-mail
-            if email_novo != usuario.email:
-                # Verifica se já existe ALGUÉM com esse e-mail
+            if not email_novo:
+                return jsonify({"msg": "O email não pode ficar vazio."}), 400
+
+            if email_novo != usuario.email.lower():
                 email_existente = db_session.execute(
-                    select(Usuario).where(Usuario.email == email_novo)
+                    select(Usuario).where(
+                        Usuario.email == email_novo,
+                        Usuario.id_usuario != id
+                    )
                 ).scalar_one_or_none()
+
                 if email_existente:
-                    return jsonify({"msg": "O email já está em uso."}), 409  # conflito
+                    return jsonify({"msg": "O email já está em uso."}), 409
 
-                usuario.email = email_novo
+        if 'senha' in data:
+            senha_nova = data.get('senha')
 
+            if not isinstance(senha_nova, str) or len(senha_nova) < 8:
+                return jsonify({
+                    "msg": "A senha deve ter pelo menos 8 caracteres."
+                }), 400
+
+        # 5. APLICAR AS ALTERAÇÕES
+
+        if nome_novo is not None:
+            usuario.nome = nome_novo
+
+        if email_novo is not None:
+            usuario.email = email_novo
+
+        if senha_nova is not None:
+            usuario.set_senha_hash(senha_nova)
 
         db_session.commit()
-        dados = {"msg": "Usuário atualizado com sucesso."}
-        return jsonify(dados), 200
+
+        return jsonify({
+            "msg": "Usuário atualizado com sucesso."
+        }), 200
+
     except Exception as e:
         db_session.rollback()
-        print("Erro ao atualizar usuário:", str(e))
-        dados = {"msg": "Erro interno ao atualizar usuário."}
-        return jsonify(dados), 500
+        print("Erro ao atualizar usuário:", e)
+
+        return jsonify({
+            "msg": "Erro interno ao atualizar usuário."
+        }), 500
+
 
 
 @app.route('/usuarios/<int:id>', methods=['GET'])
