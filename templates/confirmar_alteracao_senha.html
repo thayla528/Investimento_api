@@ -73,6 +73,7 @@
     async function confirmarAlteracao() {
         const mensagem = document.getElementById("mensagem");
 
+
         try {
             const resposta = await fetch("/confirmar-alteracao-senha", {
                 method: "POST",

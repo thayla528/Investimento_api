@@ -675,7 +675,6 @@ def obter_detalhes_usuario(id):
 
 
 
-
 def api_obter_usuario_por_cpf(cpf):
     try:
         if not isinstance(cpf, str):
