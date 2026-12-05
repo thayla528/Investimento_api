@@ -1,0 +1,130 @@
+
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Confirmar e-mail | Precision Invest</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #151015;
+            font-family: Arial, sans-serif;
+            color: white;
+        }
+
+        .container {
+            width: 90%;
+            max-width: 420px;
+            padding: 35px;
+            text-align: center;
+            background: #241c25;
+            border-radius: 16px;
+            border: 1px solid #553344;
+        }
+
+        h1 {
+            color: #f0a0c0;
+        }
+
+        p {
+            color: #ddd;
+            line-height: 1.6;
+        }
+
+        button {
+            width: 100%;
+            padding: 13px;
+            margin-top: 12px;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+
+        .sim {
+            background: #a83268;
+            color: white;
+        }
+
+        .nao {
+            background: #443641;
+            color: white;
+        }
+
+        button:hover {
+            opacity: 0.85;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+    <h1>Precision Invest</h1>
+
+    <p>
+        Seu cadastro foi iniciado!
+    </p>
+
+    <p>
+        Deseja confirmar seu endereço de e-mail
+        para ativar sua conta?
+    </p>
+
+    <button class="sim" onclick="confirmarEmail()">
+        Sim, confirmar e-mail
+    </button>
+
+    <button class="nao" onclick="recusar()">
+        Não
+    </button>
+
+    <p id="mensagem"></p>
+</div>
+
+<script>
+    const token = {{ token | tojson }};
+
+    async function confirmarEmail() {
+        const mensagem = document.getElementById("mensagem");
+
+        if (!token) {
+            mensagem.textContent = "Link de confirmação inválido.";
+            return;
+        }
+
+        try {
+            const resposta = await fetch("/confirmar-email", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ token: token })
+            });
+
+            const dados = await resposta.json();
+            mensagem.textContent = dados.msg;
+
+        } catch (erro) {
+            mensagem.textContent = "Não foi possível confirmar o e-mail.";
+        }
+    }
+
+    function recusar() {
+        document.getElementById("mensagem").textContent =
+            "A confirmação não foi realizada. Sua conta permanece pendente.";
+    }
+</script>
+
+</body>
+</html>

@@ -1,15 +1,17 @@
 from datetime import timedelta
 from functools import wraps
-
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, render_template
 import yfinance as yf
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 # Adicione o 'select' aqui junto com os outros imports do SQLAlchemy
 from sqlalchemy import select
 
+#flask email configuracao da biblioteca
 
+from flask_mail import Mail, Message
+import hashlib
 
 
 
@@ -24,6 +26,7 @@ import os
 from dotenv import load_dotenv
 
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
+from werkzeug.security import generate_password_hash
 
 from models import db_session, Usuario, Empresa, Usuario_empresa, Investimento_acao, Investimento, Renda_fixa, Cotacao, \
     Indicador_financeiro, Historico_investimento, Historico_carteira, Simulacao, Item_simulacao, Categoria_financeira, \
@@ -51,6 +54,16 @@ app.config['JWT_TOKEN_LOCATION'] = ['headers']
 app.config['JWT_HEADER_NAME'] = 'Authorization'
 app.config['JWT_HEADER_TYPE'] = 'Bearer'
 
+app.config['MAIL_SERVER'] = 'smtp.gmail.com'
+app.config['MAIL_PORT'] = 587
+app.config['MAIL_USE_TLS'] = True
+
+app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME')
+app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD')
+app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_USERNAME')
+
+mail = Mail(app)
+
 # Verificar se as chaves foram configuradas
 if not app.config['SECRET_KEY'] or not app.config['JWT_SECRET_KEY']:
     raise RuntimeError("SECRET_KEY e JWT_SECRET_KEY devem estar configuradas no arquivo .env")
@@ -60,7 +73,82 @@ jwt = JWTManager(app)
 
 DESVIAR_PROXY = {"http": None, "https": None}
 
-API_URL ='http://10.135.232.44:5003'
+API_URL ='http://192.168.0.34:5000'
+
+
+def enviar_email_verificacao(usuario):
+    # Gera um token seguro e aleatório
+    token = secrets.token_urlsafe(32)
+
+    # Salva somente o hash do token no banco
+    usuario.email_token_hash = hashlib.sha256(
+        token.encode('utf-8')
+    ).hexdigest()
+
+    # Define validade de 30 minutos
+    usuario.email_token_expira_em = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+    # Monta o link de confirmação
+    link = f"{API_URL}/verificar-email?token={token}"
+
+    mensagem = Message(
+        subject="Confirme seu e-mail - Precision Invest",
+        recipients=[usuario.email]
+    )
+
+    mensagem.body = f"""
+Olá, {usuario.nome}!
+
+Seu cadastro no Invest foi iniciado.
+
+Para confirmar seu endereço de e-mail, acesse o link abaixo:
+
+{link}
+
+Este link é válido por 30 minutos.
+
+Se você não realizou esse cadastro, ignore esta mensagem.
+
+Precision Invest
+"""
+
+    mail.send(mensagem)
+
+
+def enviar_email_alteracao_senha(usuario):
+    token = secrets.token_urlsafe(32)
+
+    usuario.senha_token_hash = hashlib.sha256(
+        token.encode('utf-8')
+    ).hexdigest()
+
+    usuario.senha_token_expira_em = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+    link = f"{API_URL}/confirmar-alteracao-senha?token={token}"
+
+    mensagem = Message(
+        subject="Confirmação de alteração de senha - Precision Invest",
+        recipients=[usuario.email]
+    )
+
+    mensagem.body = f"""Olá, {usuario.nome}!
+
+Recebemos uma solicitação para alterar a senha da sua conta Precision Invest.
+
+Para confirmar a alteração, acesse o link abaixo:
+
+{link}
+
+Este link é válido por 30 minutos e só pode ser utilizado uma vez.
+
+Se você não solicitou essa alteração, ignore este e-mail.
+Sua senha atual continuará funcionando.
+
+Precision Invest
+"""
+
+    mail.send(mensagem)
+
 
 @app.teardown_appcontext
 def shutdown_session(exception=None):
@@ -96,7 +184,6 @@ def admin_required(fn):
 
     return wrapper
 
-
 @app.route('/', methods=['GET'])
 def principal():
     print(f"def_identificacaoxx {str(datetime.now())}")
@@ -105,8 +192,6 @@ def principal():
         "atualizado_em": str(datetime.now())
     }
     return jsonify(dados), 200
-
-
 
 @app.route('/login', methods=['POST'])
 def login():
@@ -168,8 +253,195 @@ def login():
     finally:
         db_session.remove()
 
+@app.route('/verificar-email', methods=['GET'])
+def pagina_verificar_email():
+    token = request.args.get('token', '').strip()
+
+    if not token:
+        return "Link de confirmação inválido.", 400
+
+    return render_template(
+        'confirmar_email.html',
+        token=token
+    )
 
 
+@app.route('/confirmar-email', methods=['POST'])
+def verificar_email():
+    try:
+        dados = request.get_json(silent=True)
+
+        if not dados:
+            return jsonify({"msg": "Dados inválidos"}), 400
+
+        token = dados.get('token', '').strip()
+
+        if not token:
+            return jsonify({
+                "msg": "Token de verificação não informado"
+            }), 400
+
+        token_hash = hashlib.sha256(
+            token.encode('utf-8')
+        ).hexdigest()
+
+        consulta = select(Usuario).where(
+            Usuario.email_token_hash == token_hash
+        )
+
+        usuario = db_session.execute(
+            consulta
+        ).scalar_one_or_none()
+
+        if not usuario:
+            return jsonify({
+                "msg": "Link inválido ou já utilizado"
+            }), 400
+
+        if (
+            not usuario.email_token_expira_em
+            or usuario.email_token_expira_em < datetime.now(timezone.utc)
+        ):
+            return jsonify({
+                "msg": "Link expirado. Solicite um novo e-mail."
+            }), 400
+
+        usuario.email_verificado = True
+        usuario.status = 'ATIVO'
+
+        usuario.email_token_hash = None
+        usuario.email_token_expira_em = None
+
+        db_session.commit()
+
+        return jsonify({
+            "msg": "E-mail confirmado com sucesso! Sua conta está ativa."
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao verificar e-mail")
+
+        return jsonify({
+            "msg": "Erro interno ao verificar e-mail"
+        }), 500
+
+    finally:
+        db_session.remove()
+
+
+@app.route('/confirmar-alteracao-senha', methods=['GET'])
+def pagina_confirmar_alteracao_senha():
+    token = request.args.get('token', '').strip()
+
+    if not token:
+        return "Link de confirmação inválido.", 400
+
+    return render_template(
+        'confirmar_alteracao_senha.html',
+        token=token
+    )
+
+
+@app.route('/confirmar-alteracao-senha', methods=['POST'])
+def confirmar_alteracao_senha():
+    try:
+        dados = request.get_json(silent=True)
+
+        if not dados:
+            return jsonify({"msg": "Dados inválidos"}), 400
+
+        token = dados.get('token', '').strip()
+
+        if not token:
+            return jsonify({"msg": "Token não informado"}), 400
+
+        token_hash = hashlib.sha256(
+            token.encode('utf-8')
+        ).hexdigest()
+
+        usuario = db_session.execute(
+            select(Usuario).where(
+                Usuario.senha_token_hash == token_hash
+            )
+        ).scalar_one_or_none()
+
+        if not usuario:
+            return jsonify({
+                "msg": "Link inválido ou já utilizado."
+            }), 400
+
+        if (
+            not usuario.senha_token_expira_em
+            or usuario.senha_token_expira_em < datetime.now(timezone.utc)
+        ):
+            return jsonify({
+                "msg": "Link expirado. Solicite uma nova alteração."
+            }), 400
+
+        if not usuario.senha_pendente_hash:
+            return jsonify({
+                "msg": "Não existe uma alteração de senha pendente."
+            }), 400
+
+        usuario.senha_hash = usuario.senha_pendente_hash
+
+        usuario.senha_pendente_hash = None
+        usuario.senha_token_hash = None
+        usuario.senha_token_expira_em = None
+
+        db_session.commit()
+
+        return jsonify({
+            "msg": "Senha alterada com sucesso!"
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao confirmar alteração de senha")
+
+        return jsonify({
+            "msg": "Erro interno ao alterar senha."
+        }), 500
+
+    finally:
+        db_session.remove()
+
+
+@app.route('/reenviar-verificacao', methods=['POST'])
+def reenviar_verificacao():
+    try:
+        dados = request.get_json(silent=True)
+
+        if not dados:
+            return jsonify({"msg": "Dados inválidos"}), 400
+
+        email = dados.get('email', '').strip().lower()
+
+        if not email:
+            return jsonify({"msg": "Informe o e-mail"}), 400
+
+        consulta = select(Usuario).where(Usuario.email == email)
+        usuario = db_session.execute(consulta).scalar_one_or_none()
+
+        mensagem = {
+            "msg": "Se existir uma conta pendente para este e-mail, "
+                   "um novo link de confirmação será enviado."
+        }
+
+        if usuario and not usuario.email_verificado:
+            enviar_email_verificacao(usuario)
+            db_session.commit()
+
+        return jsonify(mensagem), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao reenviar verificação")
+        return jsonify({"msg": "Erro interno ao reenviar e-mail"}), 500
+
+    finally:
+        db_session.remove()
 
 
 
@@ -207,55 +479,43 @@ def cadastro():
                 "msg": "Nome ou email excede o limite permitido"
             }), 400
 
-        try:
-            user_check = select(Usuario).where(
-                Usuario.email == email
-            )
+        user_check = select(Usuario).where(Usuario.email == email)
+        usuario_existente = db_session.execute(user_check).scalar_one_or_none()
 
-            usuario_existente = db_session.execute(
-                user_check
-            ).scalar_one_or_none()
+        if usuario_existente:
+            return jsonify({"msg": "Email já cadastrado"}), 409
 
-            if usuario_existente:
-                return jsonify({"msg": "Email já cadastrado"}), 409
+        cpf_check = select(Usuario).where(Usuario.cpf == cpf)
+        cpf_existente = db_session.execute(cpf_check).scalar_one_or_none()
 
-            cpf_check = select(Usuario).where(
-                Usuario.cpf == cpf
-            )
+        if cpf_existente:
+            return jsonify({"msg": "CPF já cadastrado"}), 409
 
-            cpf_existente = db_session.execute(
-                cpf_check
-            ).scalar_one_or_none()
+        novo_usuario = Usuario(
+            nome=nome,
+            email=email,
+            cpf=cpf,
+            telefone=telefone,
+            email_verificado=False,
+            perfil='usuario',
+            status='PENDENTE'
+        )
 
-            if cpf_existente:
-                return jsonify({"msg": "CPF já cadastrado"}), 409
+        novo_usuario.set_senha_hash(senha)
 
-            novo_usuario = Usuario(
-                nome=nome,
-                email=email,
-                cpf=cpf,
-                telefone=telefone,
-                email_verificado=False,
-                perfil='usuario',
-                status='PENDENTE'
-            )
+        db_session.add(novo_usuario)
 
-            novo_usuario.set_senha_hash(senha)
+        enviar_email_verificacao(novo_usuario)
+        db_session.commit()
 
-            db_session.add(novo_usuario)
-            db_session.commit()
-
-            return jsonify({
-                "msg": "Cadastro iniciado. Confirme seu email para ativar a conta.",
-                "user_id": novo_usuario.id_usuario,
-                "email_verificado": novo_usuario.email_verificado
-            }), 201
-
-        except Exception:
-            db_session.rollback()
-            raise
+        return jsonify({
+            "msg": "Cadastro iniciado. Confirme seu email para ativar a conta.",
+            "user_id": novo_usuario.id_usuario,
+            "email_verificado": novo_usuario.email_verificado
+        }), 201
 
     except Exception:
+        db_session.rollback()
         app.logger.exception("Erro ao registrar usuário")
 
         return jsonify({
@@ -264,8 +524,6 @@ def cadastro():
 
     finally:
         db_session.remove()
-
-
 
 
 @app.route('/usuarios', methods=['GET'])
@@ -295,55 +553,40 @@ def listar_usuarios():
 @app.route('/usuarios/<int:id>', methods=['PUT'])
 @jwt_required()
 def atualizar_usuario(id):
-    # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+
     usuario_logado = get_jwt_identity()
 
     if str(usuario_logado) != str(id):
         return jsonify({
-            "msg": "Acesso negado. Você só pode atualizar o seu próprio perfil."
+            "msg": "Acesso negado. Você só pode atualizar seu próprio perfil."
         }), 403
 
-    # 2. RECEBENDO OS DADOS
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict) or not data:
         return jsonify({"msg": "JSON inválido"}), 400
 
     try:
-        # 3. BUSCA DO USUÁRIO
         usuario = db_session.get(Usuario, id)
 
         if usuario is None:
             return jsonify({"msg": "Usuário não encontrado."}), 404
 
-        # 4. VALIDAR OS DADOS ANTES DE ALTERAR
-
         nome_novo = None
-        email_novo = None
         senha_nova = None
 
         if 'nome' in data:
             nome_novo = str(data.get('nome') or '').strip()
 
-            if not nome_novo:
-                return jsonify({"msg": "O nome não pode ficar vazio."}), 400
+            if not nome_novo or len(nome_novo) > 100:
+                return jsonify({
+                    "msg": "O nome deve ter entre 1 e 100 caracteres."
+                }), 400
 
         if 'email' in data:
-            email_novo = str(data.get('email') or '').strip().lower()
-
-            if not email_novo:
-                return jsonify({"msg": "O email não pode ficar vazio."}), 400
-
-            if email_novo != usuario.email.lower():
-                email_existente = db_session.execute(
-                    select(Usuario).where(
-                        Usuario.email == email_novo,
-                        Usuario.id_usuario != id
-                    )
-                ).scalar_one_or_none()
-
-                if email_existente:
-                    return jsonify({"msg": "O email já está em uso."}), 409
+            return jsonify({
+                "msg": "A alteração de e-mail precisa de um processo próprio de confirmação."
+            }), 400
 
         if 'senha' in data:
             senha_nova = data.get('senha')
@@ -353,30 +596,42 @@ def atualizar_usuario(id):
                     "msg": "A senha deve ter pelo menos 8 caracteres."
                 }), 400
 
-        # 5. APLICAR AS ALTERAÇÕES
+            if len(senha_nova) > 128:
+                return jsonify({
+                    "msg": "A senha ultrapassa o tamanho permitido."
+                }), 400
 
         if nome_novo is not None:
             usuario.nome = nome_novo
 
-        if email_novo is not None:
-            usuario.email = email_novo
-
         if senha_nova is not None:
-            usuario.set_senha_hash(senha_nova)
+            usuario.senha_pendente_hash = generate_password_hash(senha_nova)
+
+            enviar_email_alteracao_senha(usuario)
 
         db_session.commit()
+
+        if senha_nova is not None:
+            return jsonify({
+                "msg": "Solicitação recebida! Enviamos um e-mail para confirmar a alteração da senha.",
+                "senha_alteracao_pendente": True
+            }), 200
 
         return jsonify({
             "msg": "Usuário atualizado com sucesso."
         }), 200
 
-    except Exception as e:
+    except Exception:
         db_session.rollback()
-        print("Erro ao atualizar usuário:", e)
+        app.logger.exception("Erro ao atualizar usuário")
 
         return jsonify({
             "msg": "Erro interno ao atualizar usuário."
         }), 500
+
+    finally:
+        db_session.remove()
+
 
 
 
@@ -419,42 +674,78 @@ def obter_detalhes_usuario(id):
         return jsonify(dados), 500
 
 
-def api_obter_funcionario_por_cpf(cpf):
+
+
+def api_obter_usuario_por_cpf(cpf):
     try:
-        funcionario = db_session.execute(
+        if not isinstance(cpf, str):
+            return jsonify({"erro": "CPF inválido"}), 400
+
+        cpf = ''.join(filter(str.isdigit, cpf))
+
+        if len(cpf) != 11:
+            return jsonify({"erro": "CPF inválido"}), 400
+
+        usuario = db_session.execute(
             select(Usuario).where(Usuario.cpf == cpf)
         ).scalar_one_or_none()
 
-        if not funcionario:
-            return jsonify({"erro": "Funcionario não localizado"}), 404
+        if not usuario:
+            return jsonify({"erro": "Usuário não localizado"}), 404
 
         return jsonify({
-            "nome": funcionario.nome,
-            "cpf": funcionario.cpf,
-            "email": funcionario.email,
+            "nome": usuario.nome,
+            "cpf": usuario.cpf,
+            "email": usuario.email
         }), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro interno: {str(e)}"}), 500
+
+    except Exception:
+        app.logger.exception("Erro ao consultar usuário por CPF")
+
+        return jsonify({
+            "erro": "Erro interno ao consultar usuário."
+        }), 500
+
+
+
 
 def obter_historico(ticker):
     try:
+        if not isinstance(ticker, str):
+            return {"labels": [], "valores": []}
+
         t = ticker.strip().upper()
+
+        if not t or len(t) > 15:
+            return {"labels": [], "valores": []}
+
         if not t.endswith('.SA'):
             t += '.SA'
 
         acao = yf.Ticker(t)
         hist = acao.history(period="1d", interval="5m")
 
-        if hist.empty:
+        if hist.empty or "Close" not in hist.columns:
             return {"labels": [], "valores": []}
+
+        hist = hist.dropna(subset=["Close"])
 
         return {
             "labels": hist.index.strftime("%H:%M").tolist(),
-            "valores": [round(v, 2) for v in hist["Close"].tolist()]
+            "valores": [
+                round(float(valor), 2)
+                for valor in hist["Close"].tolist()
+            ]
         }
-    except Exception as e:
-        print(f"Erro ao buscar histórico de {ticker}: {e}")
+
+    except Exception:
+        app.logger.exception(
+            "Erro ao buscar histórico do ticker %s",
+            ticker
+        )
+
         return {"labels": [], "valores": []}
+
 
 
 def obter_preco_atual(ticker):
@@ -1861,7 +2152,7 @@ def gerenciar_simulacao(id_simulacao):
 
     return jsonify({"erro": "Método não permitido."}), 405
 
-from datetime import datetime
+
 
 
 @app.route('/itens_simulacoes', methods=['GET', 'POST'])

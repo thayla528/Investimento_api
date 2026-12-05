@@ -35,6 +35,16 @@ class Usuario(Base):
 
     email_verificado = Column(Boolean, nullable=False, default=False)
 
+    #verificacao de e-mail
+
+    email_token_hash = Column(String(64), nullable=True)
+    email_token_expira_em = Column(DateTime, nullable=True)
+
+    # Verificação de alteração de senha
+    senha_pendente_hash = Column(String(255), nullable=True)
+    senha_token_hash = Column(String(64), nullable=True)
+    senha_token_expira_em = Column(DateTime, nullable=True)
+
     def set_senha_hash(self, senha):
         self.senha_hash = generate_password_hash(senha)
 

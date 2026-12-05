@@ -1,0 +1,96 @@
+
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Confirmar alteração de senha - Precision Invest</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #121212;
+            color: white;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+
+        .container {
+            background: #1e1e1e;
+            padding: 35px;
+            border-radius: 12px;
+            text-align: center;
+            max-width: 400px;
+            width: 90%;
+        }
+
+        h2 {
+            color: #e879a9;
+        }
+
+        button {
+            background: #e879a9;
+            color: #121212;
+            border: none;
+            padding: 12px 22px;
+            border-radius: 7px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+
+        button:hover {
+            opacity: 0.85;
+        }
+
+        #mensagem {
+            margin-top: 20px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+    <h2>Alteração de senha</h2>
+
+    <p>Você solicitou a alteração da senha da sua conta Precision Invest.</p>
+
+    <p>Deseja confirmar essa alteração?</p>
+
+    <button onclick="confirmarAlteracao()">
+        Sim, confirmar alteração
+    </button>
+
+    <p id="mensagem"></p>
+</div>
+
+<script>
+    const token = {{ token | tojson }};
+
+    async function confirmarAlteracao() {
+        const mensagem = document.getElementById("mensagem");
+
+        try {
+            const resposta = await fetch("/confirmar-alteracao-senha", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ token: token })
+            });
+
+            const dados = await resposta.json();
+            mensagem.textContent = dados.msg;
+
+        } catch (erro) {
+            mensagem.textContent =
+                "Não foi possível confirmar a alteração.";
+        }
+    }
+</script>
+
+</body>
+</html>
