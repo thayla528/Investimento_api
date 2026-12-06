@@ -1,9 +1,10 @@
-from datetime import timedelta
 from functools import wraps
 from flask import Flask, jsonify, request, render_template
 import yfinance as yf
 
 from datetime import datetime, timedelta, timezone
+
+from decimal import Decimal, InvalidOperation
 
 # Adicione o 'select' aqui junto com os outros imports do SQLAlchemy
 from sqlalchemy import select
@@ -14,6 +15,7 @@ from flask_mail import Mail, Message
 import hashlib
 
 
+from sqlalchemy.exc import IntegrityError
 
 import secrets # Biblioteca nativa e segura do Python
 
@@ -747,42 +749,99 @@ def obter_historico(ticker):
 
 
 
+
 def obter_preco_atual(ticker):
     try:
-        # Formata o ticker para o padrão Yahoo Finance (Ex: PETR4 -> PETR4.SA)
+        if not isinstance(ticker, str):
+            return None
+
         t = ticker.strip().upper()
+
+        if not t or len(t) > 15:
+            return None
+
         if not t.endswith('.SA'):
             t += '.SA'
 
         acao = yf.Ticker(t)
-        # Puxa o histórico do último dia
         dados = acao.history(period="1d")
 
-        if not dados.empty:
-            # Retorna o preço de fechamento mais recente
-            return round(dados['Close'].iloc[-1], 2)
+        if dados.empty or "Close" not in dados.columns:
+            return None
+
+        precos = dados["Close"].dropna()
+
+        if precos.empty:
+            return None
+
+        preco = float(precos.iloc[-1])
+
+        return round(preco, 2)
+
+    except Exception:
+        app.logger.exception(
+            "Erro ao buscar preço do ticker %s",
+            ticker
+        )
         return None
-    except Exception as e:
-        print(f"Erro ao buscar ticker {ticker}: {e}")
-        return None
+
+
+
+import math
+
 
 def buscar_dados_empresa_yf(ticker):
     try:
+        if not isinstance(ticker, str):
+            return None
+
         t = ticker.strip().upper()
+
+        if not t or len(t) > 15:
+            return None
+
         if not t.endswith('.SA'):
             t += '.SA'
 
         acao = yf.Ticker(t)
         info = acao.info
 
-        # Verifica se o ativo existe (se não tiver preço atual nem nome, é inválido)
-        preco = info.get('currentPrice') or info.get('regularMarketPrice')
-        nome = info.get('longName') or info.get('shortName')
-
-        if not preco or not nome:
+        if not isinstance(info, dict) or not info:
             return None
 
-        # Converte taxas decimais (ex: 0.15) para porcentagem (ex: 15.00)
+        def numero_valido(valor):
+            try:
+                numero = float(valor)
+
+                if not math.isfinite(numero):
+                    return None
+
+                return numero
+            except (TypeError, ValueError):
+                return None
+
+        def converter_porcentagem(valor):
+            numero = numero_valido(valor)
+
+            if numero is None:
+                return None
+
+            return round(numero * 100, 2)
+
+        preco = numero_valido(
+            info.get('currentPrice')
+        )
+
+        if preco is None:
+            preco = numero_valido(
+                info.get('regularMarketPrice')
+            )
+
+        nome = info.get('longName') or info.get('shortName')
+
+        if preco is None or preco <= 0 or not nome:
+            return None
+
         dy_raw = info.get('dividendYield')
         payout_raw = info.get('payoutRatio')
         roe_raw = info.get('returnOnEquity')
@@ -792,72 +851,163 @@ def buscar_dados_empresa_yf(ticker):
             "preco_atual": round(preco, 2),
             "nome_empresa": nome,
             "setor": info.get('sector'),
-            "tipo_acao": info.get('quoteType'),  # Ex: EQUITY
-            "valor_mercado": info.get('marketCap'),
-            "patrimonio": info.get('totalStockholderEquity'),
-            "ativos": info.get('totalAssets'),
-            "lucro_liquido": info.get('netIncomeToCommon'),
-            "dividendos_12m": info.get('dividendRate'),
-            "payout": round(payout_raw * 100, 2) if payout_raw is not None else None,
-            "dy": round(dy_raw * 100, 2) if dy_raw is not None else None,
-            "roe": round(roe_raw * 100, 2) if roe_raw is not None else None,
-            "roa": round(roa_raw * 100, 2) if roa_raw is not None else None,
-            "roic": None,  # O Yahoo Finance não fornece ROIC diretamente no .info
-            "divida": info.get('totalDebt'),
+            "tipo_acao": info.get('quoteType'),
+            "valor_mercado": numero_valido(info.get('marketCap')),
+            "patrimonio": numero_valido(info.get('totalStockholderEquity')),
+            "ativos": numero_valido(info.get('totalAssets')),
+            "lucro_liquido": numero_valido(info.get('netIncomeToCommon')),
+            "dividendos_12m": numero_valido(info.get('dividendRate')),
+            "payout": converter_porcentagem(payout_raw),
+            "dy": converter_porcentagem(dy_raw),
+            "roe": converter_porcentagem(roe_raw),
+            "roa": converter_porcentagem(roa_raw),
+            "roic": None,
+            "divida": numero_valido(info.get('totalDebt')),
             "relatorio": info.get('longBusinessSummary')
         }
-    except Exception as e:
-        print(f"Erro ao buscar dados completos de {ticker}: {e}")
+
+    except Exception:
+        app.logger.exception(
+            "Erro ao buscar dados completos do ticker %s",
+            ticker
+        )
         return None
 
 
-def gerar_relatorio_automatico(dados):
-    nome = dados.get('nome_empresa', 'A empresa')
-    setor = dados.get('setor') or 'não informado'
-    valor_mercado = f"R$ {dados['valor_mercado']:,.2f}" if dados.get('valor_mercado') else "não divulgado"
-    dy = f"{dados['dy']}%" if dados.get('dy') is not None else "não informado"
-    roe = f"{dados['roe']}%" if dados.get('roe') is not None else "não informado"
-    divida = f"R$ {dados['divida']:,.2f}" if dados.get('divida') else "não informada"
 
-    return (
-        f"Relatório Fundamentalista - {nome}\n"
-        f"• Setor de atuação: {setor}\n"
-        f"• Valor de Mercado: {valor_mercado}\n"
-        f"• Dividend Yield (12m): {dy}\n"
-        f"• Retorno sobre Patrimônio (ROE): {roe}\n"
-        f"• Dívida Total: {divida}\n\n"
-        f"Perfil Corporativo:\n{dados.get('relatorio') or 'Sem descrição adicional.'}"
-    )
+
+import math
+
+
+def gerar_relatorio_automatico(dados):
+    try:
+        if not isinstance(dados, dict):
+            return "Não foi possível gerar o relatório: dados inválidos."
+
+        def numero_valido(valor):
+            try:
+                numero = float(valor)
+
+                if not math.isfinite(numero):
+                    return None
+
+                return numero
+            except (TypeError, ValueError):
+                return None
+
+        def formatar_moeda(valor):
+            numero = numero_valido(valor)
+
+            if numero is None:
+                return "não divulgado"
+
+            return f"R$ {numero:,.2f}"
+
+        def formatar_porcentagem(valor):
+            numero = numero_valido(valor)
+
+            if numero is None:
+                return "não informado"
+
+            return f"{numero:.2f}%"
+
+        nome = dados.get('nome_empresa') or 'Empresa não identificada'
+        setor = dados.get('setor') or 'não informado'
+
+        valor_mercado = formatar_moeda(
+            dados.get('valor_mercado')
+        )
+
+        dy = formatar_porcentagem(
+            dados.get('dy')
+        )
+
+        roe = formatar_porcentagem(
+            dados.get('roe')
+        )
+
+        divida = formatar_moeda(
+            dados.get('divida')
+        )
+
+        descricao = dados.get('relatorio') or 'Sem descrição adicional.'
+
+        return (
+            f"Relatório Fundamentalista - {nome}\n"
+            f"• Setor de atuação: {setor}\n"
+            f"• Valor de Mercado: {valor_mercado}\n"
+            f"• Dividend Yield (12m): {dy}\n"
+            f"• Retorno sobre Patrimônio (ROE): {roe}\n"
+            f"• Dívida Total: {divida}\n\n"
+            f"Perfil Corporativo:\n{descricao}"
+        )
+
+    except Exception:
+        app.logger.exception("Erro ao gerar relatório automático")
+        return "Não foi possível gerar o relatório."
+
 
 
 @app.route('/cadastrar_empresa', methods=['GET', 'POST'])
+@jwt_required()
 @admin_required
 def api_empresa():
+
+    # MÉTODO POST: CADASTRAR EMPRESA
     if request.method == 'POST':
         try:
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
 
-            # O usuário envia APENAS o ticker
-            ticker = (dados.get('ticker') or '').strip().upper().replace('.SA', '')
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
+
+            # O usuário envia apenas o ticker
+            ticker = dados.get('ticker')
+
+            if not isinstance(ticker, str):
+                return jsonify({
+                    "erro": "Ticker inválido."
+                }), 400
+
+            ticker = ticker.strip().upper()
+
+            if ticker.endswith('.SA'):
+                ticker = ticker[:-3]
 
             if not ticker:
-                return jsonify({"erro": "O campo 'ticker' é obrigatório."}), 400
+                return jsonify({
+                    "erro": "O campo 'ticker' é obrigatório."
+                }), 400
 
-            # 1. Verifica se já está cadastrado no banco
-            empresa_existente = db_session.query(Empresa).filter(Empresa.ticker == ticker).first()
+            if not ticker.isalnum() or not 4 <= len(ticker) <= 6:
+                return jsonify({
+                    "erro": "Formato de ticker inválido."
+                }), 400
+
+            # 1. Verifica se já está cadastrado
+            empresa_existente = db_session.query(Empresa).filter(
+                Empresa.ticker == ticker
+            ).first()
+
             if empresa_existente:
-                return jsonify({"erro": f"A empresa '{ticker}' já está cadastrada."}), 409
+                return jsonify({
+                    "erro": f"A empresa '{ticker}' já está cadastrada."
+                }), 409
 
-            # 2. Puxa todos os dados automaticamente do Yahoo Finance
+            # 2. Busca os dados no Yahoo Finance
             dados_yf = buscar_dados_empresa_yf(ticker)
-            if not dados_yf:
-                return jsonify({"erro": f"Não foi possível encontrar dados para o ticker '{ticker}' na B3."}), 404
 
-            # 3. Gera o relatório formatado e salva no banco de dados
+            if not dados_yf:
+                return jsonify({
+                    "erro": f"Não foi possível encontrar dados para o ticker '{ticker}' na B3."
+                }), 404
+
+            # 3. Gera o relatório
             relatorio_texto = gerar_relatorio_automatico(dados_yf)
 
+            # 4. Cria a empresa
             nova_empresa = Empresa(
                 nome_empresa=dados_yf['nome_empresa'],
                 ticker=ticker,
@@ -877,6 +1027,7 @@ def api_empresa():
                 relatorio=relatorio_texto
             )
 
+            # 5. Salva no banco
             db_session.add(nova_empresa)
             db_session.commit()
 
@@ -892,20 +1043,40 @@ def api_empresa():
                 "relatorio": nova_empresa.relatorio
             }), 201
 
-        except Exception as e:
+        except IntegrityError:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno no cadastro: {str(e)}"}), 500
 
-    # Método GET: Listagem paginada
+            return jsonify({
+                "erro": "Não foi possível cadastrar: registro duplicado ou outra restrição de integridade."
+            }), 409
+
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro interno ao cadastrar empresa")
+
+            return jsonify({
+                "erro": "Erro interno ao cadastrar empresa."
+            }), 500
+
+    # MÉTODO GET: LISTAGEM PAGINADA
     page = request.args.get('page', 1, type=int)
+
+    if page < 1:
+        return jsonify({
+            "erro": "A página deve ser maior que zero."
+        }), 400
+
     per_page = 3
     offset = (page - 1) * per_page
 
     try:
         total_empresas = db_session.query(Empresa).count()
+
         total_pages = (total_empresas + per_page - 1) // per_page
 
-        resultado = db_session.query(Empresa).order_by(Empresa.id_empresa.desc()).offset(offset).limit(per_page).all()
+        resultado = db_session.query(Empresa).order_by(
+            Empresa.id_empresa.desc()
+        ).offset(offset).limit(per_page).all()
 
         lista_empresas = [{
             "id_empresa": e.id_empresa,
@@ -923,31 +1094,56 @@ def api_empresa():
             "lista_empresas": lista_empresas,
             "current_page": page,
             "total_pages": total_pages,
-            "total_empresas": total_empresas,
+            "total_empresas": total_empresas
         }), 200
 
-    except Exception as e:
-        app.logger.error(f"Erro na API de empresa: {e}", exc_info=True)
-        return jsonify({"erro": "Erro interno ao listar as empresas."}), 500
+    except Exception:
+        app.logger.exception("Erro ao listar empresas")
+
+        return jsonify({
+            "erro": "Erro interno ao listar as empresas."
+        }), 500
+
+
+
 
 @app.route('/empresa/<string:ticker>', methods=['PUT', 'DELETE'])
+@jwt_required()
 @admin_required
 def gerenciar_empresa(ticker):
-    ticker_limpo = ticker.strip().upper().replace('.SA', '')
 
-    # Busca a empresa no banco de dados
-    empresa = db_session.query(Empresa).filter(Empresa.ticker == ticker_limpo).first()
-    if not empresa:
-        return jsonify({"erro": f"Empresa com ticker '{ticker_limpo}' não encontrada."}), 404
+    try:
+        # 1. VALIDAÇÃO DO TICKER
+        ticker_limpo = ticker.strip().upper()
 
+        if ticker_limpo.endswith('.SA'):
+            ticker_limpo = ticker_limpo[:-3]
 
-    if request.method == 'PUT':
-        try:
+        if not ticker_limpo or not ticker_limpo.isalnum() or not 4 <= len(ticker_limpo) <= 6:
+            return jsonify({
+                "erro": "Ticker inválido."
+            }), 400
+
+        # 2. BUSCA A EMPRESA NO BANCO
+        empresa = db_session.query(Empresa).filter(
+            Empresa.ticker == ticker_limpo
+        ).first()
+
+        if not empresa:
+            return jsonify({
+                "erro": f"Empresa com ticker '{ticker_limpo}' não encontrada."
+            }), 404
+
+        # 3. MÉTODO PUT: ATUALIZAR EMPRESA
+        if request.method == 'PUT':
+
             dados_yf = buscar_dados_empresa_yf(ticker_limpo)
-            if not dados_yf:
-                return jsonify({"erro": f"Não foi possível obter dados atualizados para '{ticker_limpo}' no Yahoo Finance."}), 502
 
-            # Atualiza os campos da empresa existente
+            if not dados_yf:
+                return jsonify({
+                    "erro": f"Não foi possível obter dados atualizados para '{ticker_limpo}' no Yahoo Finance."
+                }), 502
+
             empresa.nome_empresa = dados_yf['nome_empresa']
             empresa.setor = dados_yf['setor']
             empresa.tipo_acao = dados_yf['tipo_acao']
@@ -978,17 +1174,48 @@ def gerenciar_empresa(ticker):
                 "data_atualizacao": empresa.data_atualizacao.isoformat() if empresa.data_atualizacao else None
             }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao atualizar empresa: {str(e)}"}), 500
+        # 4. MÉTODO DELETE: VERIFICAR VÍNCULOS E EXCLUIR
+        elif request.method == 'DELETE':
 
+            id_empresa = empresa.id_empresa
 
-    elif request.method == 'DELETE':
-        try:
+            # Verifica se existem cotações vinculadas
+            tem_cotacoes = db_session.query(Cotacao).filter(
+                Cotacao.fk_id_empresa == id_empresa
+            ).first()
+
+            # Verifica se existem indicadores financeiros
+            tem_indicadores = db_session.query(Indicador_financeiro).filter(
+                Indicador_financeiro.fk_id_empresa == id_empresa
+            ).first()
+
+            # Verifica se existem investimentos em ações
+            tem_investimentos = db_session.query(Investimento_acao).filter(
+                Investimento_acao.fk_id_empresa == id_empresa
+            ).first()
+
+            # Verifica se existem itens de simulação
+            tem_simulacoes = db_session.query(Item_simulacao).filter(
+                Item_simulacao.fk_id_empresa == id_empresa
+            ).first()
+
+            # Impede a exclusão se houver histórico financeiro
+            if any([
+                tem_cotacoes,
+                tem_indicadores,
+                tem_investimentos,
+                tem_simulacoes
+            ]):
+                return jsonify({
+                    "erro": "Não é possível excluir esta empresa porque existem registros financeiros vinculados."
+                }), 409
+
+            # Remove os vínculos dos usuários com a empresa
             db_session.query(Usuario_empresa).filter(
-                Usuario_empresa.fk_id_empresa == empresa.id_empresa
-            ).delete()
+                Usuario_empresa.fk_id_empresa == id_empresa
+            ).delete(synchronize_session=False)
 
+            # Exclui a empresa
             db_session.delete(empresa)
             db_session.commit()
 
@@ -996,71 +1223,208 @@ def gerenciar_empresa(ticker):
                 "mensagem": f"Empresa '{ticker_limpo}' deletada com sucesso!"
             }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao deletar empresa: {str(e)}"}), 500
+        return jsonify({
+            "erro": "Método não permitido."
+        }), 405
 
-    return jsonify({"erro": "Método não permitido."}), 405
+    except Exception:
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar empresa com ticker %s",
+            ticker
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar empresa."
+        }), 500
+
+
+
 
 @app.route('/investimentos_acoes', methods=['GET', 'POST'])
-@jwt_required()  # Ajuste para o seu decorator de autenticação (ex: @login_required ou @jwt_required)
+@jwt_required()
 def api_investimentos_acoes():
+
+    # 1. IDENTIFICA O USUÁRIO AUTENTICADO
+    try:
+        usuario_logado = int(get_jwt_identity())
+    except (TypeError, ValueError):
+        return jsonify({
+            "erro": "Identificação do usuário inválida."
+        }), 401
+
+    # 2. MÉTODO POST: CADASTRAR INVESTIMENTO EM AÇÕES
     if request.method == 'POST':
         try:
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
+
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
 
             fk_id_investimento = dados.get('fk_id_investimento')
-            num_acoes = dados.get('num_acoes')
+            num_acoes_raw = dados.get('num_acoes')
 
-            if not fk_id_investimento or num_acoes is None:
-                return jsonify({"erro": "Os campos 'fk_id_investimento' e 'num_acoes' são obrigatórios."}), 400
+            if fk_id_investimento is None or num_acoes_raw is None:
+                return jsonify({
+                    "erro": "Os campos 'fk_id_investimento' e 'num_acoes' são obrigatórios."
+                }), 400
 
-            # 1. Valida se o investimento pai existe
+            # Valida o ID do investimento
+            if isinstance(fk_id_investimento, bool):
+                return jsonify({"erro": "ID do investimento inválido."}), 400
+
+            try:
+                fk_id_investimento = int(fk_id_investimento)
+            except (TypeError, ValueError):
+                return jsonify({"erro": "ID do investimento inválido."}), 400
+
+            if fk_id_investimento <= 0:
+                return jsonify({"erro": "ID do investimento inválido."}), 400
+
+            # Valida a quantidade de ações
+            try:
+                if isinstance(num_acoes_raw, bool):
+                    raise InvalidOperation
+
+                num_acoes = Decimal(str(num_acoes_raw))
+
+                if not num_acoes.is_finite() or num_acoes <= 0:
+                    raise InvalidOperation
+
+            except (InvalidOperation, TypeError, ValueError):
+                return jsonify({
+                    "erro": "A quantidade de ações deve ser um número positivo válido."
+                }), 400
+
+            # 3. VERIFICA SE O INVESTIMENTO PERTENCE AO USUÁRIO
             investimento = db_session.query(Investimento).filter(
-                Investimento.id_investimento == fk_id_investimento
+                Investimento.id_investimento == fk_id_investimento,
+                Investimento.fk_id_usuario == usuario_logado
             ).first()
+
             if not investimento:
-                return jsonify({"erro": f"Investimento ID '{fk_id_investimento}' não encontrado."}), 404
+                return jsonify({
+                    "erro": "Investimento não encontrado ou não pertence ao usuário autenticado."
+                }), 404
 
-            # 2. Localiza a empresa pelo ID ou pelo Ticker
+            # 4. LOCALIZA A EMPRESA PELO ID OU TICKER
             fk_id_empresa = dados.get('fk_id_empresa')
-            ticker = (dados.get('ticker') or '').strip().upper().replace('.SA', '')
+            ticker_raw = dados.get('ticker')
 
-            if fk_id_empresa:
-                empresa = db_session.query(Empresa).filter(Empresa.id_empresa == fk_id_empresa).first()
-            elif ticker:
-                empresa = db_session.query(Empresa).filter(Empresa.ticker == ticker).first()
+            if fk_id_empresa is not None:
+
+                if isinstance(fk_id_empresa, bool):
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                try:
+                    fk_id_empresa = int(fk_id_empresa)
+                except (TypeError, ValueError):
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                if fk_id_empresa <= 0:
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.id_empresa == fk_id_empresa
+                ).first()
+
+            elif ticker_raw is not None:
+
+                if not isinstance(ticker_raw, str):
+                    return jsonify({"erro": "Ticker inválido."}), 400
+
+                ticker = ticker_raw.strip().upper()
+
+                if ticker.endswith('.SA'):
+                    ticker = ticker[:-3]
+
+                if not ticker or not ticker.isalnum() or not 4 <= len(ticker) <= 6:
+                    return jsonify({"erro": "Ticker inválido."}), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.ticker == ticker
+                ).first()
+
             else:
-                return jsonify({"erro": "Informe 'fk_id_empresa' ou 'ticker'."}), 400
+                return jsonify({
+                    "erro": "Informe 'fk_id_empresa' ou 'ticker'."
+                }), 400
 
             if not empresa:
-                return jsonify({"erro": "Empresa não encontrada no banco de dados. Cadastre-a primeiro."}), 404
+                return jsonify({
+                    "erro": "Empresa não encontrada no banco de dados. Cadastre-a primeiro."
+                }), 404
 
-            # 3. Define o preço da ação (usa o enviado no JSON ou busca o atual no Yahoo Finance)
-            preco_acao = dados.get('preco_acao')
-            if preco_acao is None:
-                preco_acao = obter_preco_atual(empresa.ticker)
-                if preco_acao is None:
-                    return jsonify({"erro": f"Não foi possível obter o preço atual de '{empresa.ticker}'. Informe 'preco_acao' manualmente."}), 400
+            # 5. DEFINE E VALIDA O PREÇO DA AÇÃO
+            preco_acao_raw = dados.get('preco_acao')
 
-            # 4. Calcula o lote automaticamente (se não for informado, considera lote padrão de 100 ações)
-            lote = dados.get('lote')
-            if lote is None:
-                lote = float(num_acoes) / 100
+            if preco_acao_raw is None:
+                preco_acao_raw = obter_preco_atual(empresa.ticker)
 
-            # 5. Trata a data_compra (aceita ISO 'YYYY-MM-DD' ou 'YYYY-MM-DD HH:MM:SS', ou usa agora)
+                if preco_acao_raw is None:
+                    return jsonify({
+                        "erro": f"Não foi possível obter o preço de '{empresa.ticker}'. Informe 'preco_acao' manualmente."
+                    }), 400
+
+            try:
+                if isinstance(preco_acao_raw, bool):
+                    raise InvalidOperation
+
+                preco_acao = Decimal(str(preco_acao_raw))
+
+                if not preco_acao.is_finite() or preco_acao <= 0:
+                    raise InvalidOperation
+
+            except (InvalidOperation, TypeError, ValueError):
+                return jsonify({
+                    "erro": "O preço da ação deve ser um número positivo válido."
+                }), 400
+
+            # 6. DEFINE E VALIDA O LOTE
+            lote_raw = dados.get('lote')
+
+            if lote_raw is None:
+                lote = num_acoes / Decimal('100')
+            else:
+                try:
+                    if isinstance(lote_raw, bool):
+                        raise InvalidOperation
+
+                    lote = Decimal(str(lote_raw))
+
+                    if not lote.is_finite() or lote <= 0:
+                        raise InvalidOperation
+
+                except (InvalidOperation, TypeError, ValueError):
+                    return jsonify({
+                        "erro": "O lote deve ser um número positivo válido."
+                    }), 400
+
+            # 7. VALIDA A DATA DA COMPRA
             data_compra_str = dados.get('data_compra')
-            if data_compra_str:
+
+            if data_compra_str is not None:
+
+                if not isinstance(data_compra_str, str) or not data_compra_str.strip():
+                    return jsonify({
+                        "erro": "Data de compra inválida."
+                    }), 400
+
                 try:
                     data_compra = datetime.fromisoformat(data_compra_str)
+
                 except ValueError:
-                    return jsonify({"erro": "Formato de 'data_compra' inválido. Use 'YYYY-MM-DD' ou 'YYYY-MM-DDTHH:MM:SS'."}), 400
+                    return jsonify({
+                        "erro": "Formato de 'data_compra' inválido. Use YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+                    }), 400
+
             else:
                 data_compra = datetime.now()
 
-            # 6. Cria e salva o registro
+            # 8. CRIA O REGISTRO
             novo_investimento_acao = Investimento_acao(
                 fk_id_empresa=empresa.id_empresa,
                 fk_id_investimento=investimento.id_investimento,
@@ -1073,7 +1437,7 @@ def api_investimentos_acoes():
             db_session.add(novo_investimento_acao)
             db_session.commit()
 
-            valor_total = round(float(num_acoes) * float(preco_acao), 2)
+            valor_total = num_acoes * preco_acao
 
             return jsonify({
                 "mensagem": "Investimento em ação registrado com sucesso!",
@@ -1081,35 +1445,87 @@ def api_investimentos_acoes():
                 "empresa": empresa.nome_empresa,
                 "ticker": empresa.ticker,
                 "fk_id_investimento": novo_investimento_acao.fk_id_investimento,
-                "num_acoes": float(novo_investimento_acao.num_acoes),
-                "preco_acao": float(novo_investimento_acao.preco_acao),
-                "lote": float(novo_investimento_acao.lote),
-                "valor_total_investido": valor_total,
-                "data_compra": novo_investimento_acao.data_compra.isoformat()
+                "num_acoes": float(num_acoes),
+                "preco_acao": float(preco_acao),
+                "lote": float(lote),
+                "valor_total_investido": round(float(valor_total), 2),
+                "data_compra": data_compra.isoformat()
             }), 201
 
-        except Exception as e:
+        except Exception:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao cadastrar investimento em ação: {str(e)}"}), 500
 
+            app.logger.exception(
+                "Erro ao cadastrar investimento em ações"
+            )
 
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    offset = (page - 1) * per_page
-    fk_id_investimento = request.args.get('fk_id_investimento', type=int)
+            return jsonify({
+                "erro": "Erro interno ao cadastrar investimento em ações."
+            }), 500
+
+    # 9. MÉTODO GET: LISTAR INVESTIMENTOS DO USUÁRIO
+
+    page_raw = request.args.get('page', '1')
 
     try:
-        query = db_session.query(Investimento_acao, Empresa).join(
-            Empresa, Investimento_acao.fk_id_empresa == Empresa.id_empresa
+        page = int(page_raw)
+
+        if page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+    except (TypeError, ValueError):
+        return jsonify({
+            "erro": "Número de página inválido."
+        }), 400
+
+    per_page = 10
+    offset = (page - 1) * per_page
+
+    fk_id_investimento = request.args.get('fk_id_investimento')
+
+    if fk_id_investimento is not None:
+
+        try:
+            fk_id_investimento = int(fk_id_investimento)
+
+            if fk_id_investimento <= 0:
+                raise ValueError
+
+        except (TypeError, ValueError):
+            return jsonify({
+                "erro": "ID do investimento inválido."
+            }), 400
+
+    try:
+        # Consulta somente investimentos pertencentes ao usuário autenticado
+        query = db_session.query(
+            Investimento_acao,
+            Empresa
+        ).join(
+            Empresa,
+            Investimento_acao.fk_id_empresa == Empresa.id_empresa
+        ).join(
+            Investimento,
+            Investimento_acao.fk_id_investimento == Investimento.id_investimento
+        ).filter(
+            Investimento.fk_id_usuario == usuario_logado
         )
 
-        if fk_id_investimento:
-            query = query.filter(Investimento_acao.fk_id_investimento == fk_id_investimento)
+        # Filtro opcional pelo investimento
+        if fk_id_investimento is not None:
+            query = query.filter(
+                Investimento_acao.fk_id_investimento == fk_id_investimento
+            )
 
         total_registros = query.count()
+
         total_pages = (total_registros + per_page - 1) // per_page
 
-        resultados = query.order_by(Investimento_acao.data_compra.desc()).offset(offset).limit(per_page).all()
+        resultados = query.order_by(
+            Investimento_acao.data_compra.desc()
+        ).offset(offset).limit(per_page).all()
 
         lista = [{
             "id_investimento_acao": inv.id_investimento_acao,
@@ -1120,7 +1536,9 @@ def api_investimentos_acoes():
             "num_acoes": float(inv.num_acoes),
             "preco_acao": float(inv.preco_acao),
             "lote": float(inv.lote),
-            "valor_total": round(float(inv.num_acoes) * float(inv.preco_acao), 2),
+            "valor_total": round(
+                float(inv.num_acoes) * float(inv.preco_acao), 2
+            ),
             "data_compra": inv.data_compra.isoformat() if inv.data_compra else None
         } for inv, emp in resultados]
 
@@ -1131,50 +1549,170 @@ def api_investimentos_acoes():
             "total_registros": total_registros
         }), 200
 
-    except Exception as e:
-        app.logger.error(f"Erro ao listar investimentos em ações: {e}", exc_info=True)
-        return jsonify({"erro": "Erro interno ao listar investimentos em ações."}), 500
+    except Exception:
+        app.logger.exception(
+            "Erro ao listar investimentos em ações"
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao listar investimentos em ações."
+        }), 500
+
+
 
 @app.route('/investimentos_acoes/<int:id_investimento_acao>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_investimento_acao(id_investimento_acao):
-    registro = db_session.query(Investimento_acao).filter(
-        Investimento_acao.id_investimento_acao == id_investimento_acao
-    ).first()
 
-    if not registro:
-        return jsonify({"erro": f"Investimento em ação ID '{id_investimento_acao}' não encontrado."}), 404
+    # 1. IDENTIFICA O USUÁRIO AUTENTICADO
+    try:
+        usuario_logado = int(get_jwt_identity())
+    except (TypeError, ValueError):
+        return jsonify({
+            "erro": "Identificação do usuário inválida."
+        }), 401
 
-    # MÉTODO PUT: Atualiza quantidade, preço, lote ou data
-    if request.method == 'PUT':
-        try:
+    try:
+        # 2. LOCALIZA O REGISTRO E VERIFICA A PROPRIEDADE
+        registro = db_session.query(Investimento_acao).join(
+            Investimento,
+            Investimento_acao.fk_id_investimento == Investimento.id_investimento
+        ).filter(
+            Investimento_acao.id_investimento_acao == id_investimento_acao,
+            Investimento.fk_id_usuario == usuario_logado
+        ).first()
+
+        if not registro:
+            return jsonify({
+                "erro": "Investimento em ação não encontrado ou não pertence ao usuário autenticado."
+            }), 404
+
+        # 3. MÉTODO PUT: ATUALIZAR LANÇAMENTO
+        if request.method == 'PUT':
+
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
 
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "JSON inválido, malformado ou vazio."
+                }), 400
+
+            # Não permite alterar o investimento pai por esta rota
+            if 'fk_id_investimento' in dados:
+                return jsonify({
+                    "erro": "Não é permitido alterar o investimento vinculado por esta rota."
+                }), 400
+
+            # Atualiza a empresa, se informada
             if 'fk_id_empresa' in dados:
-                empresa = db_session.query(Empresa).filter(Empresa.id_empresa == dados['fk_id_empresa']).first()
+
+                fk_id_empresa = dados['fk_id_empresa']
+
+                if isinstance(fk_id_empresa, bool):
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                try:
+                    fk_id_empresa = int(fk_id_empresa)
+                except (TypeError, ValueError):
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                if fk_id_empresa <= 0:
+                    return jsonify({"erro": "ID da empresa inválido."}), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.id_empresa == fk_id_empresa
+                ).first()
+
                 if not empresa:
-                    return jsonify({"erro": "Empresa informada não encontrada."}), 404
+                    return jsonify({
+                        "erro": "Empresa informada não encontrada."
+                    }), 404
+
                 registro.fk_id_empresa = empresa.id_empresa
 
-            if 'num_acoes' in dados and dados['num_acoes'] is not None:
-                registro.num_acoes = dados['num_acoes']
-                # Recalcula o lote se não tiver sido enviado explicitamente
-                if 'lote' not in dados:
-                    registro.lote = float(dados['num_acoes']) / 100
+            # Valida a quantidade de ações
+            if 'num_acoes' in dados:
 
-            if 'preco_acao' in dados and dados['preco_acao'] is not None:
-                registro.preco_acao = dados['preco_acao']
-
-            if 'lote' in dados and dados['lote'] is not None:
-                registro.lote = dados['lote']
-
-            if 'data_compra' in dados and dados['data_compra']:
                 try:
-                    registro.data_compra = datetime.fromisoformat(dados['data_compra'])
+                    valor = dados['num_acoes']
+
+                    if isinstance(valor, bool):
+                        raise InvalidOperation
+
+                    num_acoes = Decimal(str(valor))
+
+                    if not num_acoes.is_finite() or num_acoes <= 0:
+                        raise InvalidOperation
+
+                    registro.num_acoes = num_acoes
+
+                    # Recalcula o lote se não for informado
+                    if 'lote' not in dados:
+                        registro.lote = num_acoes / Decimal('100')
+
+                except (InvalidOperation, TypeError, ValueError):
+                    return jsonify({
+                        "erro": "A quantidade de ações deve ser um número positivo válido."
+                    }), 400
+
+            # Valida o preço da ação
+            if 'preco_acao' in dados:
+
+                try:
+                    valor = dados['preco_acao']
+
+                    if isinstance(valor, bool):
+                        raise InvalidOperation
+
+                    preco = Decimal(str(valor))
+
+                    if not preco.is_finite() or preco <= 0:
+                        raise InvalidOperation
+
+                    registro.preco_acao = preco
+
+                except (InvalidOperation, TypeError, ValueError):
+                    return jsonify({
+                        "erro": "O preço da ação deve ser um número positivo válido."
+                    }), 400
+
+            # Valida o lote
+            if 'lote' in dados:
+
+                try:
+                    valor = dados['lote']
+
+                    if isinstance(valor, bool):
+                        raise InvalidOperation
+
+                    lote = Decimal(str(valor))
+
+                    if not lote.is_finite() or lote <= 0:
+                        raise InvalidOperation
+
+                    registro.lote = lote
+
+                except (InvalidOperation, TypeError, ValueError):
+                    return jsonify({
+                        "erro": "O lote deve ser um número positivo válido."
+                    }), 400
+
+            # Valida a data da compra
+            if 'data_compra' in dados:
+
+                if not isinstance(dados['data_compra'], str) or not dados['data_compra'].strip():
+                    return jsonify({
+                        "erro": "Data de compra inválida."
+                    }), 400
+
+                try:
+                    registro.data_compra = datetime.fromisoformat(
+                        dados['data_compra']
+                    )
                 except ValueError:
-                    return jsonify({"erro": "Formato de 'data_compra' inválido. Use 'YYYY-MM-DD'."}), 400
+                    return jsonify({
+                        "erro": "Formato de data inválido. Use YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+                    }), 400
 
             db_session.commit()
 
@@ -1186,46 +1724,99 @@ def gerenciar_investimento_acao(id_investimento_acao):
                 "num_acoes": float(registro.num_acoes),
                 "preco_acao": float(registro.preco_acao),
                 "lote": float(registro.lote),
+                "valor_total": round(
+                    float(registro.num_acoes) * float(registro.preco_acao), 2
+                ),
                 "data_compra": registro.data_compra.isoformat()
             }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao atualizar: {str(e)}"}), 500
+        # 4. MÉTODO DELETE: EXCLUIR LANÇAMENTO
+        elif request.method == 'DELETE':
 
-    # MÉTODO DELETE: Remove o lançamento
-    elif request.method == 'DELETE':
-        try:
             db_session.delete(registro)
             db_session.commit()
 
             return jsonify({
-                "mensagem": f"Investimento em ação ID '{id_investimento_acao}' deletado com sucesso!"
+                "mensagem": "Investimento em ação deletado com sucesso!",
+                "id_investimento_acao": id_investimento_acao
             }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao deletar: {str(e)}"}), 500
+        return jsonify({
+            "erro": "Método não permitido."
+        }), 405
 
-    return jsonify({"erro": "Método não permitido."}), 405
+    except Exception:
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar investimento em ações ID %s",
+            id_investimento_acao
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar investimento em ações."
+        }), 500
+
+
+
+import math
 
 def calcular_rendimento_renda_fixa(valor_investido, taxa_anual, tempo_anos):
     """
-    Calcula juros compostos considerando taxa_anual em % (ex: 12.5) e tempo em anos.
+    Calcula juros compostos com taxa anual em porcentagem.
+
+    Exemplo:
+    taxa_anual = 12.5 representa 12,5% ao ano.
     """
-    c = float(valor_investido)
-    i = float(taxa_anual) / 100.0
-    t = float(tempo_anos)
 
-    valor_final = c * ((1 + i) ** t)
-    lucro = valor_final - c
-    percentual_rentabilidade = (lucro / c) * 100 if c > 0 else 0.0
+    try:
+        # 1. CONVERTE OS VALORES
+        if any(isinstance(v, bool) for v in (
+            valor_investido, taxa_anual, tempo_anos
+        )):
+            raise ValueError
 
-    return {
-        "valor_final": round(valor_final, 2),
-        "lucro": round(lucro, 2),
-        "percentual_rentabilidade": round(percentual_rentabilidade, 2)
-    }
+        c = float(valor_investido)
+        taxa = float(taxa_anual)
+        t = float(tempo_anos)
+
+        # 2. VALIDA OS DADOS
+        if not all(math.isfinite(v) for v in (c, taxa, t)):
+            raise ValueError
+
+        if c <= 0:
+            raise ValueError("O valor investido deve ser maior que zero.")
+
+        if taxa < 0:
+            raise ValueError("A taxa anual não pode ser negativa.")
+
+        if t < 0:
+            raise ValueError("O tempo não pode ser negativo.")
+
+        # 3. CONVERTE A TAXA PERCENTUAL
+        i = taxa / 100.0
+
+        # 4. CALCULA OS JUROS COMPOSTOS
+        valor_final = c * ((1 + i) ** t)
+
+        if not math.isfinite(valor_final):
+            raise ValueError("Resultado fora do limite numérico.")
+
+        lucro = valor_final - c
+
+        percentual_rentabilidade = (lucro / c) * 100
+
+        # 5. RETORNA OS RESULTADOS
+        return {
+            "valor_final": round(valor_final, 2),
+            "lucro": round(lucro, 2),
+            "percentual_rentabilidade": round(percentual_rentabilidade, 2)
+        }
+
+    except (TypeError, ValueError, OverflowError) as erro:
+        return {
+            "erro": str(erro) if str(erro) else "Valores informados são inválidos."
+        }
 
 
 @app.route('/rendas_fixas', methods=['GET', 'POST'])
