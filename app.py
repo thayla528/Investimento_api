@@ -1,63 +1,69 @@
+
+import os
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
+
 from functools import wraps
 from flask import Flask, jsonify, request, render_template
 import yfinance as yf
 
 from datetime import datetime, timedelta, timezone
-
-from decimal import Decimal, InvalidOperation
-
-# Adicione o 'select' aqui junto com os outros imports do SQLAlchemy
-from sqlalchemy import select
-
-#flask email configuracao da biblioteca
-
-from flask_mail import Mail, Message
-import hashlib
-
-
-import math
-
-from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from flask import request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from flask_mail import Mail, Message
+
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    jwt_required,
+    get_jwt_identity,
+    get_jwt
+)
+
+from werkzeug.security import generate_password_hash
+
+import hashlib
+import math
+import secrets
 
 from models import (
     db_session,
+    Usuario,
+    Empresa,
+    Usuario_empresa,
+    Investimento_acao,
     Investimento,
     Renda_fixa,
+    Cotacao,
+    Indicador_financeiro,
+    Historico_investimento,
+    Historico_carteira,
+    Simulacao,
+    Item_simulacao,
+    Categoria_financeira,
+    Movimentacao_financeira,
+    Orcamento,
+    Aporte_meta,
+    Meta_financeira,
+    Planejamento_financeiro,
+    Comentario,
+    Curtida,
+    Postagem,
+    Sala_chat,
+    Mensagem,
+    Participante_sala,
+    Participante_conversa,
+    Conversa_privada,
+    Solicitacao_conversa,
+    Bloqueio_usuario,
+    Denuncia,
+    Notificacao,
     inicializar_banco
 )
-from sqlalchemy.exc import IntegrityError
-
-import secrets # Biblioteca nativa e segura do Python
-
-
-# func -> Faz contas no banco (soma, média, contagem) para o Dashboard.
-# cast -> Converte tipos de dados na consulta (ex: texto para número).
-# Time -> Tipo de dado do MySQL usado para isolar apenas o horário (HH:MM:SS).
-
-import os
-from dotenv import load_dotenv
-
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
-from werkzeug.security import generate_password_hash
-
-from models import db_session, Usuario, Empresa, Usuario_empresa, Investimento_acao, Investimento, Renda_fixa, Cotacao, \
-    Indicador_financeiro, Historico_investimento, Historico_carteira, Simulacao, Item_simulacao, Categoria_financeira, \
-    Movimentacao_financeira, Orcamento, Aporte_meta, Meta_financeira, Planejamento_financeiro, Comentario, Curtida, \
-    Postagem, Sala_chat, Mensagem, Participante_sala, Participante_conversa, Conversa_privada, Solicitacao_conversa, \
-    Bloqueio_usuario, Denuncia, Notificacao
-
-# carregar variaveis de ambiente
-load_dotenv()
-
-
-
-# Carregar variáveis de ambiente
-load_dotenv()
-
 
 app = Flask(__name__)
 
@@ -84,14 +90,13 @@ if not app.config['SECRET_KEY'] or not app.config['JWT_SECRET_KEY']:
 mail = Mail(app)
 jwt = JWTManager(app)
 
-
-
 DESVIAR_PROXY = {"http": None, "https": None}
 
 API_URL = os.getenv(
     'API_URL',
     'http://127.0.0.1:5000'
 ).rstrip('/')
+
 
 
 def enviar_email_verificacao(usuario):
