@@ -15,6 +15,19 @@ from flask_mail import Mail, Message
 import hashlib
 
 
+import math
+
+from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+from flask import request, jsonify
+from flask_jwt_extended import jwt_required, get_jwt_identity
+
+from models import (
+    db_session,
+    Investimento,
+    Renda_fixa
+)
 from sqlalchemy.exc import IntegrityError
 
 import secrets # Biblioteca nativa e segura do Python
@@ -47,22 +60,15 @@ load_dotenv()
 app = Flask(__name__)
 
 # Chaves secretas
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
-app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY')
-
-# Configurações do token JWT
-app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(minutes=30)
-app.config['JWT_TOKEN_LOCATION'] = ['headers']
-app.config['JWT_HEADER_NAME'] = 'Authorization'
-app.config['JWT_HEADER_TYPE'] = 'Bearer'
-
-app.config['MAIL_SERVER'] = 'smtp.gmail.com'
+# CONFIGURAÇÃO DE EMAIL - BREVO
+app.config['MAIL_SERVER'] = 'smtp-relay.brevo.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
+app.config['MAIL_USE_SSL'] = False
 
 app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD')
-app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_USERNAME')
+app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER')
 
 mail = Mail(app)
 
@@ -410,6 +416,7 @@ def confirmar_alteracao_senha():
         db_session.remove()
 
 
+
 @app.route('/reenviar-verificacao', methods=['POST'])
 def reenviar_verificacao():
     try:
@@ -418,7 +425,7 @@ def reenviar_verificacao():
         if not dados:
             return jsonify({"msg": "Dados inválidos"}), 400
 
-        email = dados.get('email', '').strip().lower()
+        email = str(dados.get('email') or '').strip().lower()
 
         if not email:
             return jsonify({"msg": "Informe o e-mail"}), 400
@@ -440,10 +447,16 @@ def reenviar_verificacao():
     except Exception:
         db_session.rollback()
         app.logger.exception("Erro ao reenviar verificação")
-        return jsonify({"msg": "Erro interno ao reenviar e-mail"}), 500
+
+        return jsonify({
+            "msg": "Erro interno ao reenviar e-mail"
+        }), 500
 
     finally:
         db_session.remove()
+
+
+
 
 
 
@@ -481,18 +494,39 @@ def cadastro():
                 "msg": "Nome ou email excede o limite permitido"
             }), 400
 
+        # VERIFICAR EMAIL EXISTENTE
         user_check = select(Usuario).where(Usuario.email == email)
-        usuario_existente = db_session.execute(user_check).scalar_one_or_none()
+        usuario_existente = db_session.execute(
+            user_check
+        ).scalar_one_or_none()
 
         if usuario_existente:
-            return jsonify({"msg": "Email já cadastrado"}), 409
+            if not usuario_existente.email_verificado:
+                enviar_email_verificacao(usuario_existente)
+                db_session.commit()
 
+                return jsonify({
+                    "msg": "Conta pendente encontrada. Um novo link de confirmação foi enviado.",
+                    "user_id": usuario_existente.id_usuario,
+                    "email_verificado": False
+                }), 200
+
+            return jsonify({
+                "msg": "Este e-mail já possui uma conta cadastrada."
+            }), 409
+
+        # VERIFICAR CPF EXISTENTE
         cpf_check = select(Usuario).where(Usuario.cpf == cpf)
-        cpf_existente = db_session.execute(cpf_check).scalar_one_or_none()
+        cpf_existente = db_session.execute(
+            cpf_check
+        ).scalar_one_or_none()
 
         if cpf_existente:
-            return jsonify({"msg": "CPF já cadastrado"}), 409
+            return jsonify({
+                "msg": "Este CPF já está cadastrado."
+            }), 409
 
+        # CRIAR USUARIO
         novo_usuario = Usuario(
             nome=nome,
             email=email,
@@ -513,8 +547,15 @@ def cadastro():
         return jsonify({
             "msg": "Cadastro iniciado. Confirme seu email para ativar a conta.",
             "user_id": novo_usuario.id_usuario,
-            "email_verificado": novo_usuario.email_verificado
+            "email_verificado": False
         }), 201
+
+    except IntegrityError:
+        db_session.rollback()
+
+        return jsonify({
+            "msg": "Este e-mail ou CPF já está cadastrado. Verifique seus dados."
+        }), 409
 
     except Exception:
         db_session.rollback()
@@ -526,6 +567,8 @@ def cadastro():
 
     finally:
         db_session.remove()
+
+
 
 
 @app.route('/usuarios', methods=['GET'])
@@ -1818,296 +1861,820 @@ def calcular_rendimento_renda_fixa(valor_investido, taxa_anual, tempo_anos):
             "erro": str(erro) if str(erro) else "Valores informados são inválidos."
         }
 
+# ==========================================================
+# FUNÇÕES AUXILIARES PARA RENDA FIXA
+# ==========================================================
+
+# Converte valores numéricos para Decimal.
+# Isso reduz problemas de precisão em cálculos financeiros.
+def converter_decimal(valor, campo, obrigatorio=True, minimo=None):
+    if valor is None:
+        if obrigatorio:
+            raise ValueError(f"O campo '{campo}' é obrigatório.")
+        return None
+
+    try:
+        numero = Decimal(str(valor))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"O campo '{campo}' deve ser numérico.")
+
+    if not numero.is_finite():
+        raise ValueError(f"O campo '{campo}' possui um valor inválido.")
+
+    if minimo is not None and numero < Decimal(str(minimo)):
+        raise ValueError(f"O campo '{campo}' deve ser maior ou igual a {minimo}.")
+
+    return numero
+
+
+# Converte uma data recebida em texto para datetime.
+def converter_data(valor, campo, obrigatorio=True):
+    if not valor:
+        if obrigatorio:
+            raise ValueError(f"O campo '{campo}' é obrigatório.")
+        return None
+
+    if isinstance(valor, datetime):
+        return valor
+
+    try:
+        # Aceita YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS.
+        return datetime.fromisoformat(valor)
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"Data inválida em '{campo}'. Use YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+        )
+
+
+# Converte um valor recebido para booleano.
+# Não utiliza bool("false"), pois isso retornaria True.
+def converter_booleano(valor, campo, padrao=False):
+    if valor is None:
+        return padrao
+
+    if isinstance(valor, bool):
+        return valor
+
+    raise ValueError(f"O campo '{campo}' deve ser true ou false.")
+
+
+# Calcula uma aplicação prefixada.
+# A taxa é anual e informada em porcentagem.
+# O cálculo utiliza os dias reais entre aplicação e vencimento.
+def calcular_rendimento_renda_fixa(valor_investido, taxa_anual, dias):
+    valor_investido = converter_decimal(
+        valor_investido, "valor_investido", minimo=Decimal("0.01")
+    )
+
+    taxa_anual = converter_decimal(
+        taxa_anual, "taxa", minimo=0
+    )
+
+    if dias <= 0:
+        raise ValueError("O período da aplicação deve ser maior que zero.")
+
+    taxa_decimal = float(taxa_anual / Decimal("100"))
+    periodo_anos = dias / 365.0
+
+    try:
+        fator = math.pow(1 + taxa_decimal, periodo_anos)
+    except (ValueError, OverflowError):
+        raise ValueError("Não foi possível calcular o rendimento informado.")
+
+    if not math.isfinite(fator):
+        raise ValueError("O resultado do cálculo é inválido.")
+
+    valor_final = (
+        valor_investido * Decimal(str(fator))
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    lucro = (
+        valor_final - valor_investido
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    percentual = (
+        (lucro / valor_investido) * Decimal("100")
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    return {
+        "lucro": lucro,
+        "percentual_rentabilidade": percentual,
+        "valor_final": valor_final
+    }
+
+
+# Prepara e valida os dados da aplicação.
+# É utilizada tanto no POST quanto no PUT.
+def preparar_dados_renda_fixa(dados, registro=None):
+    dados_atuais = {}
+
+    if registro:
+        dados_atuais = {
+            "tipo": registro.tipo,
+            "indexador": registro.indexador,
+            "modalidade_taxa": registro.modalidade_taxa,
+            "taxa": registro.taxa,
+            "valor_investido": registro.valor_investido,
+            "data_aplicacao": registro.data_aplicacao,
+            "data_vencimento": registro.data_vencimento,
+            "data_carencia": registro.data_carencia,
+            "liquidez": registro.liquidez,
+            "emissor": registro.emissor,
+            "codigo_titulo": registro.codigo_titulo,
+            "convencao_calculo": registro.convencao_calculo,
+            "cupom_semestral": registro.cupom_semestral,
+            "percentual_indexador": registro.percentual_indexador,
+            "taxa_custodia": registro.taxa_custodia,
+            "taxa_administracao": registro.taxa_administracao
+        }
+
+    # Atualiza somente os campos enviados.
+    campos = dict(dados_atuais)
+    campos.update(dados)
+
+    tipo = campos.get("tipo")
+    indexador = campos.get("indexador")
+    modalidade = campos.get("modalidade_taxa")
+    liquidez = campos.get("liquidez")
+
+    if not isinstance(tipo, str) or not tipo.strip():
+        raise ValueError("O campo 'tipo' é obrigatório.")
+
+    if not isinstance(liquidez, str) or not liquidez.strip():
+        raise ValueError("O campo 'liquidez' é obrigatório.")
+
+    if not isinstance(modalidade, str):
+        raise ValueError("O campo 'modalidade_taxa' é obrigatório.")
+
+    tipo = tipo.strip()
+    indexador = str(indexador or "").strip().upper()
+    modalidade = modalidade.strip().upper()
+    liquidez = liquidez.strip().upper()
+
+    # Nesta etapa, somente a modalidade prefixada está implementada.
+    # Não aplicamos uma fórmula prefixada a CDI, IPCA ou SELIC.
+    if modalidade != "PREFIXADA":
+        raise ValueError(
+            "Cálculo automático ainda não implementado para esta modalidade. "
+            "Por enquanto, utilize modalidade_taxa='PREFIXADA' e "
+            "indexador='PREFIXADO'."
+        )
+
+    if indexador != "PREFIXADO":
+        raise ValueError(
+            "Para modalidade PREFIXADA, utilize indexador='PREFIXADO'."
+        )
+
+    taxa = converter_decimal(
+        campos.get("taxa"), "taxa", minimo=0
+    )
+
+    valor_investido = converter_decimal(
+        campos.get("valor_investido"),
+        "valor_investido",
+        minimo=Decimal("0.01")
+    )
+
+    data_aplicacao = converter_data(
+        campos.get("data_aplicacao"), "data_aplicacao"
+    )
+
+    data_vencimento = converter_data(
+        campos.get("data_vencimento"), "data_vencimento"
+    )
+
+    data_carencia = converter_data(
+        campos.get("data_carencia"), "data_carencia", obrigatorio=False
+    )
+
+    if data_vencimento <= data_aplicacao:
+        raise ValueError(
+            "A data de vencimento deve ser posterior à data de aplicação."
+        )
+
+    if data_carencia and data_carencia < data_aplicacao:
+        raise ValueError(
+            "A data de carência não pode ser anterior à aplicação."
+        )
+
+    if data_carencia and data_carencia > data_vencimento:
+        raise ValueError(
+            "A data de carência não pode ser posterior ao vencimento."
+        )
+
+    dias = (data_vencimento - data_aplicacao).days
+
+    if dias <= 0:
+        raise ValueError("O período da aplicação deve ser maior que zero.")
+
+    # O modelo atual possui Numeric(20, 2) para tempo.
+    tempo = (
+        Decimal(dias) / Decimal("365")
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    calculo = calcular_rendimento_renda_fixa(
+        valor_investido,
+        taxa,
+        dias
+    )
+
+    percentual_indexador = converter_decimal(
+        campos.get("percentual_indexador"),
+        "percentual_indexador",
+        obrigatorio=False,
+        minimo=0
+    )
+
+    taxa_custodia = converter_decimal(
+        campos.get("taxa_custodia"),
+        "taxa_custodia",
+        obrigatorio=False,
+        minimo=0
+    )
+
+    taxa_administracao = converter_decimal(
+        campos.get("taxa_administracao"),
+        "taxa_administracao",
+        obrigatorio=False,
+        minimo=0
+    )
+
+    cupom_semestral = converter_booleano(
+        campos.get("cupom_semestral"),
+        "cupom_semestral",
+        padrao=False
+    )
+
+    return {
+        "tipo": tipo,
+        "indexador": indexador,
+        "modalidade_taxa": modalidade,
+        "taxa": taxa,
+        "percentual_indexador": percentual_indexador,
+        "tempo": tempo,
+        "liquidez": liquidez,
+        "data_aplicacao": data_aplicacao,
+        "data_carencia": data_carencia,
+        "data_vencimento": data_vencimento,
+        "emissor": campos.get("emissor"),
+        "codigo_titulo": campos.get("codigo_titulo"),
+        "convencao_calculo": campos.get("convencao_calculo"),
+        "cupom_semestral": cupom_semestral,
+        "taxa_custodia": taxa_custodia,
+        "taxa_administracao": taxa_administracao,
+        "valor_investido": valor_investido,
+        "lucro": calculo["lucro"],
+        "percentual_rentabilidade": calculo["percentual_rentabilidade"],
+        "valor_final": calculo["valor_final"]
+    }
+
+
+# Converte os dados do modelo para JSON.
+def serializar_renda_fixa(rf):
+    def numero(valor):
+        return float(valor) if valor is not None else None
+
+    return {
+        "id_renda_fixa": rf.id_renda_fixa,
+        "fk_id_investimento": rf.fk_id_investimento,
+        "tipo": rf.tipo,
+        "indexador": rf.indexador,
+        "modalidade_taxa": rf.modalidade_taxa,
+        "taxa": numero(rf.taxa),
+        "percentual_indexador": numero(rf.percentual_indexador),
+        "tempo": numero(rf.tempo),
+        "liquidez": rf.liquidez,
+        "data_aplicacao": rf.data_aplicacao.isoformat() if rf.data_aplicacao else None,
+        "data_carencia": rf.data_carencia.isoformat() if rf.data_carencia else None,
+        "data_vencimento": rf.data_vencimento.isoformat() if rf.data_vencimento else None,
+        "emissor": rf.emissor,
+        "codigo_titulo": rf.codigo_titulo,
+        "convencao_calculo": rf.convencao_calculo,
+        "cupom_semestral": rf.cupom_semestral,
+        "taxa_custodia": numero(rf.taxa_custodia),
+        "taxa_administracao": numero(rf.taxa_administracao),
+        "valor_investido": numero(rf.valor_investido),
+        "lucro": numero(rf.lucro),
+        "percentual_rentabilidade": numero(rf.percentual_rentabilidade),
+        "valor_final": numero(rf.valor_final)
+    }
+
+# ==========================================================
+# CADASTRAR E LISTAR RENDA FIXA
+# ==========================================================
 
 @app.route('/rendas_fixas', methods=['GET', 'POST'])
-@jwt_required()  # Ajuste para o seu decorator de autenticação
+@jwt_required()
 def api_rendas_fixas():
+
+    usuario_id = get_jwt_identity()
+
+    # ======================================================
+    # POST: CADASTRAR RENDA FIXA
+    # ======================================================
+
     if request.method == 'POST':
         try:
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
 
-            fk_id_investimento = dados.get('fk_id_investimento')
-            tipo = (dados.get('tipo') or '').strip()
-            indexador = (dados.get('indexador') or '').strip().upper()
-            taxa = dados.get('taxa')
-            valor_investido = dados.get('valor_investido')
-            data_vencimento_str = dados.get('data_vencimento')
-
-            # Validação dos campos obrigatórios de entrada
-            if not all([fk_id_investimento, tipo, indexador, taxa is not None, valor_investido is not None, data_vencimento_str]):
+            if not isinstance(dados, dict):
                 return jsonify({
-                    "erro": "Campos obrigatórios: 'fk_id_investimento', 'tipo', 'indexador', 'taxa', 'valor_investido' e 'data_vencimento'."
+                    "erro": "JSON inválido ou malformado."
                 }), 400
 
-            # 1. Verifica se o investimento pai existe
-            investimento = db_session.query(Investimento).filter(
-                Investimento.id_investimento == fk_id_investimento
-            ).first()
-            if not investimento:
-                return jsonify({"erro": f"Investimento ID '{fk_id_investimento}' não encontrado."}), 404
+            fk_id_investimento = dados.get("fk_id_investimento")
 
-            # 2. Trata data_aplicacao (padrão: hoje) e data_vencimento
-            data_aplicacao_str = dados.get('data_aplicacao')
+            if fk_id_investimento is None:
+                return jsonify({
+                    "erro": "O campo 'fk_id_investimento' é obrigatório."
+                }), 400
+
             try:
-                data_aplicacao = datetime.fromisoformat(data_aplicacao_str) if data_aplicacao_str else datetime.now()
-                data_vencimento = datetime.fromisoformat(data_vencimento_str)
-            except ValueError:
-                return jsonify({"erro": "Formato de data inválido. Use 'YYYY-MM-DD' ou 'YYYY-MM-DDTHH:MM:SS'."}), 400
+                fk_id_investimento = int(fk_id_investimento)
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "O ID do investimento deve ser um número inteiro."
+                }), 400
 
-            if data_vencimento <= data_aplicacao:
-                return jsonify({"erro": "A 'data_vencimento' deve ser posterior à 'data_aplicacao'."}), 400
+            # Verifica se o investimento pertence ao usuário autenticado.
+            investimento = db_session.query(Investimento).filter(
+                Investimento.id_investimento == fk_id_investimento,
+                Investimento.fk_id_usuario == int(usuario_id)
+            ).first()
 
-            # 3. Calcula o tempo em anos (se não enviado)
-            tempo = dados.get('tempo')
-            if tempo is None:
-                dias = (data_vencimento - data_aplicacao).days
-                tempo = round(dias / 365.0, 2)
+            if not investimento:
+                return jsonify({
+                    "erro": "Investimento não encontrado ou não pertence ao usuário."
+                }), 404
 
-            # 4. Calcula lucro, percentual_rentabilidade e valor_final (ou usa os enviados)
-            calculo = calcular_rendimento_renda_fixa(valor_investido, taxa, tempo)
-            lucro = dados.get('lucro') if dados.get('lucro') is not None else calculo['lucro']
-            percentual_rentabilidade = (
-                dados.get('percentual_rentabilidade')
-                if dados.get('percentual_rentabilidade') is not None
-                else calculo['percentual_rentabilidade']
-            )
-            valor_final = dados.get('valor_final') if dados.get('valor_final') is not None else calculo['valor_final']
+            # Prepara e valida todos os dados.
+            dados_renda = preparar_dados_renda_fixa(dados)
 
-            # 5. Cria e salva no banco
-            nova_renda_fixa = Renda_fixa(
+            nova_renda = Renda_fixa(
                 fk_id_investimento=investimento.id_investimento,
-                tipo=tipo,
-                indexador=indexador,
-                taxa=taxa,
-                tempo=tempo,
-                valor_investido=valor_investido,
-                lucro=lucro,
-                percentual_rentabilidade=percentual_rentabilidade,
-                valor_final=valor_final,
-                data_aplicacao=data_aplicacao,
-                data_vencimento=data_vencimento
+                **dados_renda
             )
 
-            db_session.add(nova_renda_fixa)
+            db_session.add(nova_renda)
             db_session.commit()
 
             return jsonify({
-                "mensagem": "Aplicação em Renda Fixa cadastrada com sucesso!",
-                "id_renda_fixa": nova_renda_fixa.id_renda_fixa,
-                "fk_id_investimento": nova_renda_fixa.fk_id_investimento,
-                "tipo": nova_renda_fixa.tipo,
-                "indexador": nova_renda_fixa.indexador,
-                "taxa": float(nova_renda_fixa.taxa),
-                "tempo_anos": float(nova_renda_fixa.tempo),
-                "valor_investido": float(nova_renda_fixa.valor_investido),
-                "lucro": float(nova_renda_fixa.lucro),
-                "percentual_rentabilidade": float(nova_renda_fixa.percentual_rentabilidade),
-                "valor_final": float(nova_renda_fixa.valor_final),
-                "data_aplicacao": nova_renda_fixa.data_aplicacao.isoformat(),
-                "data_vencimento": nova_renda_fixa.data_vencimento.isoformat()
+                "mensagem": "Aplicação em renda fixa cadastrada com sucesso!",
+                "renda_fixa": serializar_renda_fixa(nova_renda)
             }), 201
 
-        except Exception as e:
+        except ValueError as e:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao cadastrar renda fixa: {str(e)}"}), 500
+            return jsonify({"erro": str(e)}), 400
 
-    # ==========================================================
-    # MÉTODO GET: Listagem paginada (com filtro por investimento)
-    # ==========================================================
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    offset = (page - 1) * per_page
-    fk_id_investimento = request.args.get('fk_id_investimento', type=int)
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro ao cadastrar renda fixa.")
+            return jsonify({
+                "erro": "Erro interno ao cadastrar renda fixa."
+            }), 500
+
+    # ======================================================
+    # GET: LISTAR RENDA FIXA DO USUÁRIO
+    # ======================================================
 
     try:
-        query = db_session.query(Renda_fixa)
+        try:
+            page = int(request.args.get("page", 1))
+        except (ValueError, TypeError):
+            return jsonify({
+                "erro": "O parâmetro 'page' deve ser um número inteiro."
+            }), 400
+
+        if page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+        per_page = 10
+        offset = (page - 1) * per_page
+
+        query = db_session.query(Renda_fixa).join(
+            Investimento,
+            Renda_fixa.fk_id_investimento == Investimento.id_investimento
+        ).filter(
+            Investimento.fk_id_usuario == int(usuario_id)
+        )
+
+        fk_id_investimento = request.args.get("fk_id_investimento")
 
         if fk_id_investimento:
-            query = query.filter(Renda_fixa.fk_id_investimento == fk_id_investimento)
+            try:
+                fk_id_investimento = int(fk_id_investimento)
+            except ValueError:
+                return jsonify({
+                    "erro": "O ID do investimento deve ser um número inteiro."
+                }), 400
+
+            query = query.filter(
+                Renda_fixa.fk_id_investimento == fk_id_investimento
+            )
 
         total_registros = query.count()
         total_pages = (total_registros + per_page - 1) // per_page
 
-        resultados = query.order_by(Renda_fixa.data_vencimento.asc()).offset(offset).limit(per_page).all()
-
-        lista = [{
-            "id_renda_fixa": rf.id_renda_fixa,
-            "fk_id_investimento": rf.fk_id_investimento,
-            "tipo": rf.tipo,
-            "indexador": rf.indexador,
-            "taxa": float(rf.taxa),
-            "tempo": float(rf.tempo),
-            "valor_investido": float(rf.valor_investido),
-            "lucro": float(rf.lucro),
-            "percentual_rentabilidade": float(rf.percentual_rentabilidade),
-            "valor_final": float(rf.valor_final),
-            "data_aplicacao": rf.data_aplicacao.isoformat() if rf.data_aplicacao else None,
-            "data_vencimento": rf.data_vencimento.isoformat() if rf.data_vencimento else None
-        } for rf in resultados]
+        resultados = query.order_by(
+            Renda_fixa.data_vencimento.asc()
+        ).offset(offset).limit(per_page).all()
 
         return jsonify({
-            "rendas_fixas": lista,
+            "rendas_fixas": [
+                serializar_renda_fixa(rf) for rf in resultados
+            ],
             "current_page": page,
+            "per_page": per_page,
             "total_pages": total_pages,
             "total_registros": total_registros
         }), 200
 
-    except Exception as e:
-        app.logger.error(f"Erro ao listar rendas fixas: {e}", exc_info=True)
-        return jsonify({"erro": "Erro interno ao listar rendas fixas."}), 500
+    except Exception:
+        app.logger.exception("Erro ao listar rendas fixas.")
+        return jsonify({
+            "erro": "Erro interno ao listar rendas fixas."
+        }), 500
+
+# ==========================================================
+# ATUALIZAR E EXCLUIR RENDA FIXA
+# ==========================================================
 
 @app.route('/rendas_fixas/<int:id_renda_fixa>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_renda_fixa(id_renda_fixa):
-    registro = db_session.query(Renda_fixa).filter(
-        Renda_fixa.id_renda_fixa == id_renda_fixa
+
+    usuario_id = get_jwt_identity()
+
+    # Busca somente aplicações vinculadas ao usuário autenticado.
+    registro = db_session.query(Renda_fixa).join(
+        Investimento,
+        Renda_fixa.fk_id_investimento == Investimento.id_investimento
+    ).filter(
+        Renda_fixa.id_renda_fixa == id_renda_fixa,
+        Investimento.fk_id_usuario == int(usuario_id)
     ).first()
 
     if not registro:
-        return jsonify({"erro": f"Renda fixa ID '{id_renda_fixa}' não encontrada."}), 404
+        return jsonify({
+            "erro": "Renda fixa não encontrada ou não pertence ao usuário."
+        }), 404
 
-    # MÉTODO PUT: Atualiza dados e recalcula rendimentos automaticamente
+    # ======================================================
+    # PUT: ATUALIZAR RENDA FIXA
+    # ======================================================
+
     if request.method == 'PUT':
         try:
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
 
-            if 'tipo' in dados and dados['tipo']:
-                registro.tipo = dados['tipo'].strip()
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
 
-            if 'indexador' in dados and dados['indexador']:
-                registro.indexador = dados['indexador'].strip().upper()
+            # Permite alterar o investimento vinculado,
+            # desde que ele também pertença ao usuário.
+            novo_investimento_id = dados.get("fk_id_investimento")
 
-            if 'taxa' in dados and dados['taxa'] is not None:
-                registro.taxa = dados['taxa']
+            if novo_investimento_id is not None:
+                try:
+                    novo_investimento_id = int(novo_investimento_id)
+                except (ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O ID do investimento deve ser um número inteiro."
+                    }), 400
 
-            if 'valor_investido' in dados and dados['valor_investido'] is not None:
-                registro.valor_investido = dados['valor_investido']
+                novo_investimento = db_session.query(Investimento).filter(
+                    Investimento.id_investimento == novo_investimento_id,
+                    Investimento.fk_id_usuario == int(usuario_id)
+                ).first()
 
-            try:
-                if 'data_aplicacao' in dados and dados['data_aplicacao']:
-                    registro.data_aplicacao = datetime.fromisoformat(dados['data_aplicacao'])
-                if 'data_vencimento' in dados and dados['data_vencimento']:
-                    registro.data_vencimento = datetime.fromisoformat(dados['data_vencimento'])
-            except ValueError:
-                return jsonify({"erro": "Formato de data inválido. Use 'YYYY-MM-DD'."}), 400
+                if not novo_investimento:
+                    return jsonify({
+                        "erro": "O investimento informado não existe ou não pertence ao usuário."
+                    }), 404
 
-            if registro.data_vencimento <= registro.data_aplicacao:
-                return jsonify({"erro": "A 'data_vencimento' deve ser posterior à 'data_aplicacao'."}), 400
-
-            # Recalcula o tempo se as datas mudaram e o tempo não foi enviado manualmente
-            if 'tempo' in dados and dados['tempo'] is not None:
-                registro.tempo = dados['tempo']
-            else:
-                dias = (registro.data_vencimento - registro.data_aplicacao).days
-                registro.tempo = round(dias / 365.0, 2)
-
-            # Recalcula lucro, rentabilidade e valor final (fora do else!)
-            calculo = calcular_rendimento_renda_fixa(registro.valor_investido, registro.taxa, registro.tempo)
-            registro.lucro = dados.get('lucro') if dados.get('lucro') is not None else calculo['lucro']
-
-            registro.percentual_rentabilidade = (
-                dados.get('percentual_rentabilidade')
-                if dados.get('percentual_rentabilidade') is not None
-                else calculo['percentual_rentabilidade']
+            # Valida os dados novos junto com os dados já cadastrados.
+            dados_renda = preparar_dados_renda_fixa(
+                dados,
+                registro=registro
             )
-            registro.valor_final = (
-                dados.get('valor_final')
-                if dados.get('valor_final') is not None
-                else calculo['valor_final']
-            )
+
+            # Atualiza os campos permitidos.
+            for campo, valor in dados_renda.items():
+                setattr(registro, campo, valor)
+
+            if novo_investimento_id is not None:
+                registro.fk_id_investimento = novo_investimento_id
 
             db_session.commit()
 
             return jsonify({
                 "mensagem": "Renda fixa atualizada com sucesso!",
-                "id_renda_fixa": registro.id_renda_fixa,
-                "tipo": registro.tipo,
-                "indexador": registro.indexador,
-                "taxa": float(registro.taxa),
-                "tempo": float(registro.tempo),
-                "valor_investido": float(registro.valor_investido),
-                "lucro": float(registro.lucro),
-                "percentual_rentabilidade": float(registro.percentual_rentabilidade),
-                "valor_final": float(registro.valor_final),
-                "data_aplicacao": registro.data_aplicacao.isoformat(),
-                "data_vencimento": registro.data_vencimento.isoformat()
+                "renda_fixa": serializar_renda_fixa(registro)
             }), 200
 
-        except Exception as e:
+        except ValueError as e:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao atualizar renda fixa: {str(e)}"}), 500
+            return jsonify({"erro": str(e)}), 400
 
-    # MÉTODO DELETE: Remove a aplicação
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro ao atualizar renda fixa.")
+            return jsonify({
+                "erro": "Erro interno ao atualizar renda fixa."
+            }), 500
+
+    # ======================================================
+    # DELETE: EXCLUIR RENDA FIXA
+    # ======================================================
+
     elif request.method == 'DELETE':
         try:
             db_session.delete(registro)
             db_session.commit()
 
             return jsonify({
-                "mensagem": f"Renda fixa ID '{id_renda_fixa}' deletada com sucesso!"
+                "mensagem": "Renda fixa excluída com sucesso!",
+                "id_renda_fixa": id_renda_fixa
             }), 200
 
-        except Exception as e:
+        except Exception:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao deletar renda fixa: {str(e)}"}), 500
+            app.logger.exception("Erro ao excluir renda fixa.")
+            return jsonify({
+                "erro": "Erro interno ao excluir renda fixa."
+            }), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+# ==========================================================
+# FUNÇÕES AUXILIARES DE COTAÇÕES
+# ==========================================================
 
+# Converte valores para Decimal e valida números.
+def converter_valor_cotacao(valor, campo, casas=4, minimo=0):
+    try:
+        numero = Decimal(str(valor))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"O campo '{campo}' deve ser numérico.")
+
+    if not numero.is_finite():
+        raise ValueError(f"O campo '{campo}' possui um valor inválido.")
+
+    if numero < Decimal(str(minimo)):
+        raise ValueError(f"O campo '{campo}' não pode ser menor que {minimo}.")
+
+    formato = Decimal("1").scaleb(-casas)
+
+    return numero.quantize(formato, rounding=ROUND_HALF_UP)
+
+
+# Converte a data recebida para datetime.
+def converter_data_cotacao(valor):
+    if not valor:
+        return datetime.now()
+
+    try:
+        return datetime.fromisoformat(valor)
+    except (ValueError, TypeError):
+        raise ValueError(
+            "Data inválida. Utilize YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+        )
+
+
+# Valida a coerência dos preços de abertura, fechamento, máxima e mínima.
+def validar_precos_cotacao(abertura, fechamento, maximo, minimo):
+    if maximo < abertura or maximo < fechamento or maximo < minimo:
+        raise ValueError(
+            "O preço máximo não pode ser menor que os demais preços."
+        )
+
+    if minimo > abertura or minimo > fechamento or minimo > maximo:
+        raise ValueError(
+            "O preço mínimo não pode ser maior que os demais preços."
+        )
+
+
+# Busca a cotação mais recente disponível no Yahoo Finance.
+def buscar_cotacao_yahoo(ticker):
+    codigo = ticker if ticker.endswith(".SA") else f"{ticker}.SA"
+
+    try:
+        acao = yf.Ticker(codigo)
+
+        # Cinco dias ajudam a evitar falhas quando não há negociação hoje.
+        historico = acao.history(period="5d", auto_adjust=False)
+
+        if historico.empty:
+            raise ValueError(
+                f"Não foi possível encontrar cotações para '{ticker}'."
+            )
+
+        # Seleciona o último registro válido.
+        historico = historico.dropna(
+            subset=["Open", "High", "Low", "Close", "Volume"]
+        )
+
+        if historico.empty:
+            raise ValueError(
+                f"Não existem dados completos para '{ticker}'."
+            )
+
+        ultimo = historico.iloc[-1]
+
+        data_indice = historico.index[-1]
+
+        if hasattr(data_indice, "to_pydatetime"):
+            data_cotacao = data_indice.to_pydatetime()
+        else:
+            data_cotacao = data_indice
+
+        # Remove o fuso horário para compatibilidade com DateTime do SQLite.
+        if getattr(data_cotacao, "tzinfo", None) is not None:
+            data_cotacao = data_cotacao.replace(tzinfo=None)
+
+        return {
+            "preco_abertura": ultimo["Open"],
+            "preco_fechamento": ultimo["Close"],
+            "preco_maximo": ultimo["High"],
+            "preco_minimo": ultimo["Low"],
+            "volume_negociado": ultimo["Volume"],
+            "data_cotacao": data_cotacao
+        }
+
+    except ValueError:
+        raise
+
+    except Exception:
+        app.logger.exception(
+            "Erro ao consultar cotação no Yahoo Finance: %s", ticker
+        )
+        raise ValueError(
+            f"Não foi possível consultar a cotação de '{ticker}' no momento."
+        )
+
+# ==========================================================
+# CADASTRAR E LISTAR COTAÇÕES
+# ==========================================================
 
 @app.route('/cotacoes', methods=['GET', 'POST'])
-@jwt_required()  # Ajuste para o seu decorator de autenticação
+@jwt_required()
 def api_cotacoes():
+
+    # ======================================================
+    # POST: CADASTRAR COTAÇÃO
+    # ======================================================
+
     if request.method == 'POST':
         try:
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
 
-            # Localiza a empresa pelo ID ou pelo Ticker
-            fk_id_empresa = dados.get('fk_id_empresa')
-            ticker = (dados.get('ticker') or '').strip().upper().replace('.SA', '')
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
 
-            if fk_id_empresa:
-                empresa = db_session.query(Empresa).filter(Empresa.id_empresa == fk_id_empresa).first()
-            elif ticker:
-                empresa = db_session.query(Empresa).filter(Empresa.ticker == ticker).first()
+            # Localiza a empresa pelo ID ou ticker.
+            fk_id_empresa = dados.get("fk_id_empresa")
+            ticker = dados.get("ticker")
+
+            if fk_id_empresa is None and not ticker:
+                return jsonify({
+                    "erro": "Informe 'fk_id_empresa' ou 'ticker'."
+                }), 400
+
+            if fk_id_empresa is not None:
+                try:
+                    fk_id_empresa = int(fk_id_empresa)
+
+                    if fk_id_empresa <= 0:
+                        raise ValueError
+
+                except (ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O ID da empresa deve ser um inteiro positivo."
+                    }), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.id_empresa == fk_id_empresa
+                ).first()
+
             else:
-                return jsonify({"erro": "Informe 'fk_id_empresa' ou 'ticker'."}), 400
+                if not isinstance(ticker, str):
+                    return jsonify({
+                        "erro": "O ticker deve ser um texto."
+                    }), 400
+
+                ticker = ticker.strip().upper()
+
+                if ticker.endswith(".SA"):
+                    ticker = ticker[:-3]
+
+                if not ticker:
+                    return jsonify({
+                        "erro": "Informe um ticker válido."
+                    }), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.ticker == ticker
+                ).first()
 
             if not empresa:
-                return jsonify({"erro": "Empresa não encontrada no banco de dados."}), 404
+                return jsonify({
+                    "erro": "Empresa não encontrada no banco de dados."
+                }), 404
 
-            # Se os preços não forem enviados manualmente, busca automático no Yahoo Finance
-            preco_abertura = dados.get('preco_abertura')
-            preco_fechamento = dados.get('preco_fechamento')
-            preco_maximo = dados.get('preco_maximo')
-            preco_minimo = dados.get('preco_minimo')
-            volume_negociado = dados.get('volume_negociado')
+            # Verifica se todos os preços foram informados manualmente.
+            campos_precos = [
+                "preco_abertura",
+                "preco_fechamento",
+                "preco_maximo",
+                "preco_minimo",
+                "volume_negociado"
+            ]
 
-            if any(v is None for v in [preco_abertura, preco_fechamento, preco_maximo, preco_minimo, volume_negociado]):
-                acao = yf.Ticker(f"{empresa.ticker}.SA")
-                hist = acao.history(period="1d")
+            valores_enviados = [
+                dados.get(campo) is not None
+                for campo in campos_precos
+            ]
 
-                if hist.empty:
-                    return jsonify({"erro": f"Não foi possível obter a cotação de '{empresa.ticker}' no Yahoo Finance."}), 404
+            # Não mistura valores manuais com valores do Yahoo Finance.
+            if any(valores_enviados) and not all(valores_enviados):
+                return jsonify({
+                    "erro": (
+                        "Informe todos os preços e o volume manualmente "
+                        "ou deixe todos ausentes para consultar o Yahoo Finance."
+                    )
+                }), 400
 
-                ultimo = hist.iloc[-1]
-                preco_abertura = preco_abertura if preco_abertura is not None else round(float(ultimo['Open']), 4)
-                preco_fechamento = preco_fechamento if preco_fechamento is not None else round(float(ultimo['Close']), 4)
-                preco_maximo = preco_maximo if preco_maximo is not None else round(float(ultimo['High']), 4)
-                preco_minimo = preco_minimo if preco_minimo is not None else round(float(ultimo['Low']), 4)
-                volume_negociado = volume_negociado if volume_negociado is not None else round(float(ultimo['Volume']), 2)
+            # Se todos foram enviados, utiliza os valores recebidos.
+            if all(valores_enviados):
+                valores = {
+                    campo: dados[campo]
+                    for campo in campos_precos
+                }
 
-            data_cotacao = (
-                datetime.fromisoformat(dados['data_cotacao'])
-                if dados.get('data_cotacao')
-                else datetime.now()
+                data_cotacao = converter_data_cotacao(
+                    dados.get("data_cotacao")
+                )
+
+                origem = "MANUAL"
+
+            # Caso contrário, busca os dados automaticamente.
+            else:
+                valores = buscar_cotacao_yahoo(empresa.ticker)
+
+                data_cotacao = valores.pop("data_cotacao")
+
+                origem = "YAHOO_FINANCE"
+
+            # Validação dos valores numéricos.
+            preco_abertura = converter_valor_cotacao(
+                valores["preco_abertura"],
+                "preco_abertura",
+                casas=4,
+                minimo=Decimal("0.0001")
             )
 
+            preco_fechamento = converter_valor_cotacao(
+                valores["preco_fechamento"],
+                "preco_fechamento",
+                casas=4,
+                minimo=Decimal("0.0001")
+            )
+
+            preco_maximo = converter_valor_cotacao(
+                valores["preco_maximo"],
+                "preco_maximo",
+                casas=4,
+                minimo=Decimal("0.0001")
+            )
+
+            preco_minimo = converter_valor_cotacao(
+                valores["preco_minimo"],
+                "preco_minimo",
+                casas=4,
+                minimo=Decimal("0.0001")
+            )
+
+            volume_negociado = converter_valor_cotacao(
+                valores["volume_negociado"],
+                "volume_negociado",
+                casas=2,
+                minimo=0
+            )
+
+            # Confere a coerência entre os preços.
+            validar_precos_cotacao(
+                preco_abertura,
+                preco_fechamento,
+                preco_maximo,
+                preco_minimo
+            )
+
+            # Cria o registro.
             nova_cotacao = Cotacao(
                 fk_id_empresa=empresa.id_empresa,
                 preco_abertura=preco_abertura,
@@ -2123,147 +2690,478 @@ def api_cotacoes():
 
             return jsonify({
                 "mensagem": "Cotação registrada com sucesso!",
-                "id_cotacao": nova_cotacao.id_cotacao,
-                "ticker": empresa.ticker,
-                "preco_abertura": float(nova_cotacao.preco_abertura),
-                "preco_fechamento": float(nova_cotacao.preco_fechamento),
-                "preco_maximo": float(nova_cotacao.preco_maximo),
-                "preco_minimo": float(nova_cotacao.preco_minimo),
-                "volume_negociado": float(nova_cotacao.volume_negociado),
-                "data_cotacao": nova_cotacao.data_cotacao.isoformat()
+                "origem": origem,
+                "cotacao": {
+                    "id_cotacao": nova_cotacao.id_cotacao,
+                    "fk_id_empresa": empresa.id_empresa,
+                    "ticker": empresa.ticker,
+                    "preco_abertura": float(nova_cotacao.preco_abertura),
+                    "preco_fechamento": float(nova_cotacao.preco_fechamento),
+                    "preco_maximo": float(nova_cotacao.preco_maximo),
+                    "preco_minimo": float(nova_cotacao.preco_minimo),
+                    "volume_negociado": float(nova_cotacao.volume_negociado),
+                    "data_cotacao": nova_cotacao.data_cotacao.isoformat()
+                }
             }), 201
 
-        except Exception as e:
+        except ValueError as e:
             db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao cadastrar cotação: {str(e)}"}), 500
+            return jsonify({
+                "erro": str(e)
+            }), 400
 
-    # MÉTODO GET: Listagem paginada (com filtro opcional por ticker ou fk_id_empresa)
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    offset = (page - 1) * per_page
-    fk_id_empresa = request.args.get('fk_id_empresa', type=int)
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro ao cadastrar cotação.")
+
+            return jsonify({
+                "erro": "Erro interno ao cadastrar cotação."
+            }), 500
+
+    # ======================================================
+    # GET: LISTAR COTAÇÕES
+    # ======================================================
 
     try:
+        # Validação da página.
+        try:
+            page = int(request.args.get("page", 1))
+        except (ValueError, TypeError):
+            return jsonify({
+                "erro": "O parâmetro 'page' deve ser um número inteiro."
+            }), 400
+
+        if page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+        per_page = 10
+        offset = (page - 1) * per_page
+
+        # Consulta das cotações com suas empresas.
         query = db_session.query(Cotacao, Empresa).join(
-            Empresa, Cotacao.fk_id_empresa == Empresa.id_empresa
+            Empresa,
+            Cotacao.fk_id_empresa == Empresa.id_empresa
         )
 
-        if fk_id_empresa:
-            query = query.filter(Cotacao.fk_id_empresa == fk_id_empresa)
+        # Filtro pelo ID da empresa.
+        fk_id_empresa = request.args.get("fk_id_empresa")
 
+        if fk_id_empresa:
+            try:
+                fk_id_empresa = int(fk_id_empresa)
+
+                if fk_id_empresa <= 0:
+                    raise ValueError
+
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "O ID da empresa deve ser um inteiro positivo."
+                }), 400
+
+            query = query.filter(
+                Cotacao.fk_id_empresa == fk_id_empresa
+            )
+
+        # Filtro pelo ticker.
+        ticker = request.args.get("ticker")
+
+        if ticker:
+            ticker = ticker.strip().upper()
+
+            if ticker.endswith(".SA"):
+                ticker = ticker[:-3]
+
+            query = query.filter(
+                Empresa.ticker == ticker
+            )
+
+        # Paginação.
         total = query.count()
         total_pages = (total + per_page - 1) // per_page
-        resultados = query.order_by(Cotacao.data_cotacao.desc()).offset(offset).limit(per_page).all()
 
-        lista = [{
-            "id_cotacao": c.id_cotacao,
-            "fk_id_empresa": c.fk_id_empresa,
-            "ticker": emp.ticker,
-            "preco_abertura": float(c.preco_abertura),
-            "preco_fechamento": float(c.preco_fechamento),
-            "preco_maximo": float(c.preco_maximo),
-            "preco_minimo": float(c.preco_minimo),
-            "volume_negociado": float(c.volume_negociado),
-            "data_cotacao": c.data_cotacao.isoformat()
-        } for c, emp in resultados]
+        resultados = query.order_by(
+            Cotacao.data_cotacao.desc(),
+            Cotacao.id_cotacao.desc()
+        ).offset(offset).limit(per_page).all()
+
+        # Monta a resposta.
+        lista = []
+
+        for cotacao, empresa in resultados:
+            lista.append({
+                "id_cotacao": cotacao.id_cotacao,
+                "fk_id_empresa": cotacao.fk_id_empresa,
+                "ticker": empresa.ticker,
+                "preco_abertura": float(cotacao.preco_abertura),
+                "preco_fechamento": float(cotacao.preco_fechamento),
+                "preco_maximo": float(cotacao.preco_maximo),
+                "preco_minimo": float(cotacao.preco_minimo),
+                "volume_negociado": float(cotacao.volume_negociado),
+                "data_cotacao": cotacao.data_cotacao.isoformat()
+            })
 
         return jsonify({
             "cotacoes": lista,
             "current_page": page,
+            "per_page": per_page,
             "total_pages": total_pages,
             "total_registros": total
         }), 200
 
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar cotações: {str(e)}"}), 500
+    except Exception:
+        app.logger.exception("Erro ao listar cotações.")
+
+        return jsonify({
+            "erro": "Erro interno ao listar cotações."
+        }), 500
 
 
+# ==========================================================
+# ATUALIZAR E EXCLUIR COTAÇÕES
+# SOMENTE ADMINISTRADORES
+# ==========================================================
 
 @app.route('/cotacoes/<int:id_cotacao>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_cotacao(id_cotacao):
-    cotacao = db_session.query(Cotacao).filter(Cotacao.id_cotacao == id_cotacao).first()
-    if not cotacao:
-        return jsonify({"erro": f"Cotação ID '{id_cotacao}' não encontrada."}), 404
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+    try:
+        # ==================================================
+        # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+        # ==================================================
 
-            if 'preco_abertura' in dados:
-                cotacao.preco_abertura = dados['preco_abertura']
-            if 'preco_fechamento' in dados:
-                cotacao.preco_fechamento = dados['preco_fechamento']
-            if 'preco_maximo' in dados:
-                cotacao.preco_maximo = dados['preco_maximo']
-            if 'preco_minimo' in dados:
-                cotacao.preco_minimo = dados['preco_minimo']
-            if 'volume_negociado' in dados:
-                cotacao.volume_negociado = dados['volume_negociado']
-            if 'data_cotacao' in dados and dados['data_cotacao']:
-                cotacao.data_cotacao = datetime.fromisoformat(dados['data_cotacao'])
+        usuario_id = get_jwt_identity()
+
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario or usuario.perfil != "admin":
+            return jsonify({
+                "erro": "Acesso negado. Somente administradores podem gerenciar cotações."
+            }), 403
+
+        # ==================================================
+        # 2. LOCALIZAÇÃO DA COTAÇÃO
+        # ==================================================
+
+        cotacao = db_session.query(Cotacao).filter(
+            Cotacao.id_cotacao == id_cotacao
+        ).first()
+
+        if not cotacao:
+            return jsonify({
+                "erro": f"Cotação ID '{id_cotacao}' não encontrada."
+            }), 404
+
+        # ==================================================
+        # PUT: ATUALIZAR COTAÇÃO
+        # ==================================================
+
+        if request.method == 'PUT':
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
+
+            # Campos numéricos permitidos para atualização.
+            campos_precos = {
+                "preco_abertura": 4,
+                "preco_fechamento": 4,
+                "preco_maximo": 4,
+                "preco_minimo": 4,
+                "volume_negociado": 2
+            }
+
+            # Primeiro reúne os valores atuais.
+            # Assim, é possível atualizar somente um campo.
+            valores = {
+                "preco_abertura": cotacao.preco_abertura,
+                "preco_fechamento": cotacao.preco_fechamento,
+                "preco_maximo": cotacao.preco_maximo,
+                "preco_minimo": cotacao.preco_minimo,
+                "volume_negociado": cotacao.volume_negociado
+            }
+
+            # Valida os campos enviados sem alterar o banco ainda.
+            for campo, casas in campos_precos.items():
+
+                if campo in dados:
+
+                    if dados[campo] is None:
+                        return jsonify({
+                            "erro": f"O campo '{campo}' não pode ser nulo."
+                        }), 400
+
+                    valores[campo] = converter_valor_cotacao(
+                        dados[campo],
+                        campo,
+                        casas=casas,
+                        minimo=(
+                            0 if campo == "volume_negociado"
+                            else Decimal("0.0001")
+                        )
+                    )
+
+            # Verifica a coerência entre os preços.
+            validar_precos_cotacao(
+                valores["preco_abertura"],
+                valores["preco_fechamento"],
+                valores["preco_maximo"],
+                valores["preco_minimo"]
+            )
+
+            # Valida a data, se ela foi enviada.
+            nova_data = cotacao.data_cotacao
+
+            if "data_cotacao" in dados:
+
+                if not dados["data_cotacao"]:
+                    return jsonify({
+                        "erro": "A data da cotação não pode ser vazia."
+                    }), 400
+
+                nova_data = converter_data_cotacao(
+                    dados["data_cotacao"]
+                )
+
+            # Somente depois de todas as validações,
+            # atualiza os dados da cotação.
+            cotacao.preco_abertura = valores["preco_abertura"]
+            cotacao.preco_fechamento = valores["preco_fechamento"]
+            cotacao.preco_maximo = valores["preco_maximo"]
+            cotacao.preco_minimo = valores["preco_minimo"]
+            cotacao.volume_negociado = valores["volume_negociado"]
+            cotacao.data_cotacao = nova_data
 
             db_session.commit()
-            return jsonify({"mensagem": "Cotação atualizada com sucesso!", "id_cotacao": cotacao.id_cotacao}), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar cotação: {str(e)}"}), 500
+            return jsonify({
+                "mensagem": "Cotação atualizada com sucesso!",
+                "cotacao": {
+                    "id_cotacao": cotacao.id_cotacao,
+                    "fk_id_empresa": cotacao.fk_id_empresa,
+                    "preco_abertura": float(cotacao.preco_abertura),
+                    "preco_fechamento": float(cotacao.preco_fechamento),
+                    "preco_maximo": float(cotacao.preco_maximo),
+                    "preco_minimo": float(cotacao.preco_minimo),
+                    "volume_negociado": float(cotacao.volume_negociado),
+                    "data_cotacao": cotacao.data_cotacao.isoformat()
+                }
+            }), 200
 
-    elif request.method == 'DELETE':
-        try:
+        # ==================================================
+        # DELETE: EXCLUIR COTAÇÃO
+        # ==================================================
+
+        elif request.method == 'DELETE':
+
             db_session.delete(cotacao)
             db_session.commit()
-            return jsonify({"mensagem": f"Cotação ID '{id_cotacao}' deletada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar cotação: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Cotação excluída com sucesso!",
+                "id_cotacao": id_cotacao
+            }), 200
+
+    except ValueError as e:
+        db_session.rollback()
+
+        return jsonify({
+            "erro": str(e)
+        }), 400
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar cotação.")
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar cotação."
+        }), 500
+
+    return jsonify({
+        "erro": "Método não permitido."
+    }), 405
+
+
 
 @app.route('/indicadores', methods=['GET', 'POST'])
 @jwt_required()
 def api_indicadores():
+
+    # ==========================================================
+    # MÉTODO POST: CADASTRAR INDICADORES FINANCEIROS
+    # SOMENTE ADMINISTRADORES
+    # ==========================================================
+
     if request.method == 'POST':
+
         try:
+            # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+
+            usuario_id = get_jwt_identity()
+
+            usuario = db_session.query(Usuario).filter(
+                Usuario.id_usuario == int(usuario_id)
+            ).first()
+
+            if not usuario or usuario.perfil != "admin":
+                return jsonify({
+                    "erro": "Acesso negado. Somente administradores podem cadastrar indicadores."
+                }), 403
+
+            # 2. RECEBENDO OS DADOS
+
             dados = request.get_json(silent=True)
-            if not dados:
-                return jsonify({"erro": "JSON inválido ou malformado."}), 400
+
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
+
+            # 3. IDENTIFICANDO A EMPRESA
 
             fk_id_empresa = dados.get('fk_id_empresa')
-            ticker = (dados.get('ticker') or '').strip().upper().replace('.SA', '')
 
-            if fk_id_empresa:
-                empresa = db_session.query(Empresa).filter(Empresa.id_empresa == fk_id_empresa).first()
+            ticker = (
+                dados.get('ticker') or ''
+            ).strip().upper()
+
+            if ticker.endswith('.SA'):
+                ticker = ticker[:-3]
+
+            if fk_id_empresa is not None:
+
+                try:
+                    fk_id_empresa = int(fk_id_empresa)
+
+                    if fk_id_empresa <= 0:
+                        raise ValueError
+
+                except (ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O ID da empresa deve ser um número inteiro positivo."
+                    }), 400
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.id_empresa == fk_id_empresa
+                ).first()
+
             elif ticker:
-                empresa = db_session.query(Empresa).filter(Empresa.ticker == ticker).first()
+
+                empresa = db_session.query(Empresa).filter(
+                    Empresa.ticker == ticker
+                ).first()
+
             else:
-                return jsonify({"erro": "Informe 'fk_id_empresa' ou 'ticker'."}), 400
+                return jsonify({
+                    "erro": "Informe 'fk_id_empresa' ou 'ticker'."
+                }), 400
 
             if not empresa:
-                return jsonify({"erro": "Empresa não encontrada no banco de dados."}), 404
+                return jsonify({
+                    "erro": "Empresa não encontrada no banco de dados."
+                }), 404
 
-            # Busca automático no Yahoo Finance se os valores não forem enviados no JSON
-            acao = yf.Ticker(f"{empresa.ticker}.SA")
-            info = acao.info or {}
+            # 4. CONVERSÃO E VALIDAÇÃO DOS VALORES
 
-            roe_yf = round(info['returnOnEquity'] * 100, 4) if info.get('returnOnEquity') is not None else 0
-            roa_yf = round(info['returnOnAssets'] * 100, 4) if info.get('returnOnAssets') is not None else 0
-            payout_yf = round(info['payoutRatio'] * 100, 2) if info.get('payoutRatio') is not None else 0
+            def converter_indicador(valor, campo, minimo=None):
+
+                try:
+                    numero = Decimal(str(valor))
+
+                    if not numero.is_finite():
+                        raise ValueError
+
+                    if minimo is not None and numero < minimo:
+                        raise ValueError
+
+                    return numero
+
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValueError(
+                        f"O campo '{campo}' possui um valor inválido."
+                    )
+
+            # 5. BUSCA AUTOMÁTICA NO YAHOO FINANCE
+
+            campos_yahoo = {
+                "roe": ("returnOnEquity", True),
+                "roa": ("returnOnAssets", True),
+                "payout": ("payoutRatio", True),
+                "divida": ("totalDebt", False),
+                "patrimonio": ("totalStockholderEquity", False),
+                "lucro_liquido": ("netIncomeToCommon", False)
+            }
+
+            info = {}
+
+            try:
+                acao = yf.Ticker(f"{empresa.ticker}.SA")
+                info = acao.info or {}
+
+            except Exception:
+                app.logger.exception(
+                    "Falha ao consultar indicadores no Yahoo Finance."
+                )
+
+            # 6. PREPARAÇÃO DOS INDICADORES
+
+            valores = {}
+
+            for campo, (campo_yahoo, percentual) in campos_yahoo.items():
+
+                if dados.get(campo) is not None:
+
+                    valor = dados[campo]
+
+                else:
+
+                    valor_yahoo = info.get(campo_yahoo)
+
+                    if valor_yahoo is None:
+                        valor = 0
+
+                    else:
+                        valor = valor_yahoo
+
+                        if percentual:
+                            valor = Decimal(str(valor)) * Decimal("100")
+
+                valores[campo] = converter_indicador(
+                    valor,
+                    campo,
+                    minimo=Decimal("0") if campo == "divida" else None
+                )
+
+            # ROIC não possui fallback automático nesta implementação.
+            roic = converter_indicador(
+                dados.get('roic', 0),
+                'roic'
+            )
+
+            # 7. CADASTRANDO O INDICADOR
 
             novo_indicador = Indicador_financeiro(
                 fk_id_empresa=empresa.id_empresa,
-                roic=dados.get('roic') if dados.get('roic') is not None else 0,
-                roe=dados.get('roe') if dados.get('roe') is not None else roe_yf,
-                roa=dados.get('roa') if dados.get('roa') is not None else roa_yf,
-                divida=dados.get('divida') if dados.get('divida') is not None else (info.get('totalDebt') or 0),
-                patrimonio=dados.get('patrimonio') if dados.get('patrimonio') is not None else (info.get('totalStockholderEquity') or 0),
-                lucro_liquido=dados.get('lucro_liquido') if dados.get('lucro_liquido') is not None else (info.get('netIncomeToCommon') or 0),
-                payout=dados.get('payout') if dados.get('payout') is not None else payout_yf
+                roic=roic,
+                roe=valores["roe"],
+                roa=valores["roa"],
+                divida=valores["divida"],
+                patrimonio=valores["patrimonio"],
+                lucro_liquido=valores["lucro_liquido"],
+                payout=valores["payout"]
             )
 
             db_session.add(novo_indicador)
             db_session.commit()
+
+            # 8. RETORNO
 
             return jsonify({
                 "mensagem": "Indicadores financeiros registrados com sucesso!",
@@ -2276,136 +3174,439 @@ def api_indicadores():
                 "patrimonio": float(novo_indicador.patrimonio),
                 "lucro_liquido": float(novo_indicador.lucro_liquido),
                 "payout": float(novo_indicador.payout),
-                "data_adicao": novo_indicador.data_adicao.isoformat() if novo_indicador.data_adicao else None
+                "data_adicao": (
+                    novo_indicador.data_adicao.isoformat()
+                    if novo_indicador.data_adicao else None
+                )
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro interno ao cadastrar indicadores: {str(e)}"}), 500
+        except ValueError as e:
 
-    # MÉTODO GET: Listagem paginada
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    offset = (page - 1) * per_page
-    fk_id_empresa = request.args.get('fk_id_empresa', type=int)
+            db_session.rollback()
+
+            return jsonify({
+                "erro": str(e)
+            }), 400
+
+        except Exception:
+
+            db_session.rollback()
+
+            app.logger.exception(
+                "Erro ao cadastrar indicadores financeiros."
+            )
+
+            return jsonify({
+                "erro": "Erro interno ao cadastrar indicadores financeiros."
+            }), 500
+
+    # ==========================================================
+    # MÉTODO GET: LISTAR INDICADORES FINANCEIROS
+    # USUÁRIOS AUTENTICADOS
+    # ==========================================================
 
     try:
-        query = db_session.query(Indicador_financeiro, Empresa).join(
-            Empresa, Indicador_financeiro.fk_id_empresa == Empresa.id_empresa
+
+        # 1. PAGINAÇÃO
+
+        page = request.args.get('page', default=1, type=int)
+
+        per_page = 10
+
+        if page is None or page < 1:
+            return jsonify({
+                "erro": "O número da página deve ser maior que zero."
+            }), 400
+
+        offset = (page - 1) * per_page
+
+        # 2. FILTRO POR EMPRESA
+
+        fk_id_empresa = request.args.get(
+            'fk_id_empresa',
+            type=int
         )
 
-        if fk_id_empresa:
-            query = query.filter(Indicador_financeiro.fk_id_empresa == fk_id_empresa)
+        if request.args.get('fk_id_empresa') is not None:
+
+            if fk_id_empresa is None or fk_id_empresa <= 0:
+                return jsonify({
+                    "erro": "O ID da empresa informado é inválido."
+                }), 400
+
+        # 3. CONSULTA AO BANCO
+
+        query = db_session.query(
+            Indicador_financeiro,
+            Empresa
+        ).join(
+            Empresa,
+            Indicador_financeiro.fk_id_empresa == Empresa.id_empresa
+        )
+
+        if fk_id_empresa is not None:
+
+            query = query.filter(
+                Indicador_financeiro.fk_id_empresa == fk_id_empresa
+            )
+
+        # 4. CONTAGEM E PAGINAÇÃO
 
         total = query.count()
-        total_pages = (total + per_page - 1) // per_page
-        resultados = query.order_by(Indicador_financeiro.data_adicao.desc()).offset(offset).limit(per_page).all()
 
-        lista = [{
-            "id_indicador": ind.id_indicador,
-            "fk_id_empresa": ind.fk_id_empresa,
-            "ticker": emp.ticker,
-            "roic": float(ind.roic),
-            "roe": float(ind.roe),
-            "roa": float(ind.roa),
-            "divida": float(ind.divida),
-            "patrimonio": float(ind.patrimonio),
-            "lucro_liquido": float(ind.lucro_liquido),
-            "payout": float(ind.payout),
-            "data_adicao": ind.data_adicao.isoformat() if ind.data_adicao else None
-        } for ind, emp in resultados]
+        total_pages = (
+            (total + per_page - 1) // per_page
+        )
+
+        resultados = query.order_by(
+            Indicador_financeiro.data_adicao.desc(),
+            Indicador_financeiro.id_indicador.desc()
+        ).offset(
+            offset
+        ).limit(
+            per_page
+        ).all()
+
+        # 5. ORGANIZAÇÃO DOS RESULTADOS
+
+        lista = []
+
+        for ind, emp in resultados:
+
+            lista.append({
+                "id_indicador": ind.id_indicador,
+                "fk_id_empresa": ind.fk_id_empresa,
+                "ticker": emp.ticker,
+                "roic": float(ind.roic),
+                "roe": float(ind.roe),
+                "roa": float(ind.roa),
+                "divida": float(ind.divida),
+                "patrimonio": float(ind.patrimonio),
+                "lucro_liquido": float(ind.lucro_liquido),
+                "payout": float(ind.payout),
+                "data_adicao": (
+                    ind.data_adicao.isoformat()
+                    if ind.data_adicao else None
+                )
+            })
+
+        # 6. RESPOSTA
 
         return jsonify({
             "indicadores": lista,
             "current_page": page,
+            "per_page": per_page,
             "total_pages": total_pages,
             "total_registros": total
         }), 200
 
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar indicadores: {str(e)}"}), 500
+    except Exception:
+
+        app.logger.exception(
+            "Erro ao listar indicadores financeiros."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao listar indicadores financeiros."
+        }), 500
+
+
 
 @app.route('/indicadores/<int:id_indicador>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_indicador(id_indicador):
-    indicador = db_session.query(Indicador_financeiro).filter(
-        Indicador_financeiro.id_indicador == id_indicador
-    ).first()
 
-    if not indicador:
-        return jsonify({"erro": f"Indicador ID '{id_indicador}' não encontrado."}), 404
+    try:
+        # ==========================================================
+        # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+        # SOMENTE ADMINISTRADORES
+        # ==========================================================
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+        usuario_id = get_jwt_identity()
 
-            for campo in ['roic', 'roe', 'roa', 'divida', 'patrimonio', 'lucro_liquido', 'payout']:
-                if campo in dados and dados[campo] is not None:
-                    setattr(indicador, campo, dados[campo])
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario or usuario.perfil != "admin":
+            return jsonify({
+                "erro": "Acesso negado. Somente administradores podem gerenciar indicadores."
+            }), 403
+
+        # ==========================================================
+        # 2. LOCALIZANDO O INDICADOR
+        # ==========================================================
+
+        indicador = db_session.query(Indicador_financeiro).filter(
+            Indicador_financeiro.id_indicador == id_indicador
+        ).first()
+
+        if not indicador:
+            return jsonify({
+                "erro": f"Indicador ID '{id_indicador}' não encontrado."
+            }), 404
+
+        # ==========================================================
+        # MÉTODO PUT: ATUALIZAR INDICADOR
+        # ==========================================================
+
+        if request.method == 'PUT':
+
+            # 3. RECEBENDO OS DADOS
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Informe os dados em um JSON válido para atualizar o indicador."
+                }), 400
+
+            # 4. CAMPOS PERMITIDOS PARA ATUALIZAÇÃO
+
+            campos_permitidos = [
+                'roic',
+                'roe',
+                'roa',
+                'divida',
+                'patrimonio',
+                'lucro_liquido',
+                'payout'
+            ]
+
+            campos_recebidos = [
+                campo for campo in dados
+                if campo in campos_permitidos
+            ]
+
+            if not campos_recebidos:
+                return jsonify({
+                    "erro": "Nenhum campo válido foi informado para atualização."
+                }), 400
+
+            # 5. VALIDANDO OS VALORES
+
+            valores_convertidos = {}
+
+            for campo in campos_recebidos:
+
+                valor = dados[campo]
+
+                if valor is None:
+                    return jsonify({
+                        "erro": f"O campo '{campo}' não pode ser nulo."
+                    }), 400
+
+                try:
+                    numero = Decimal(str(valor))
+
+                    if not numero.is_finite():
+                        raise ValueError
+
+                    # Dívida não pode ser negativa.
+                    if campo == 'divida' and numero < 0:
+                        return jsonify({
+                            "erro": "O campo 'divida' não pode ser negativo."
+                        }), 400
+
+                    valores_convertidos[campo] = numero
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": f"O campo '{campo}' deve possuir um valor numérico válido."
+                    }), 400
+
+            # 6. APLICANDO AS ALTERAÇÕES
+
+            for campo, valor in valores_convertidos.items():
+                setattr(indicador, campo, valor)
+
+            # 7. SALVANDO NO BANCO
 
             db_session.commit()
-            return jsonify({"mensagem": "Indicador atualizado com sucesso!", "id_indicador": indicador.id_indicador}), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar indicador: {str(e)}"}), 500
+            return jsonify({
+                "mensagem": "Indicador atualizado com sucesso!",
+                "id_indicador": indicador.id_indicador,
+                "fk_id_empresa": indicador.fk_id_empresa,
+                "roic": float(indicador.roic),
+                "roe": float(indicador.roe),
+                "roa": float(indicador.roa),
+                "divida": float(indicador.divida),
+                "patrimonio": float(indicador.patrimonio),
+                "lucro_liquido": float(indicador.lucro_liquido),
+                "payout": float(indicador.payout),
+                "data_adicao": (
+                    indicador.data_adicao.isoformat()
+                    if indicador.data_adicao else None
+                )
+            }), 200
 
-    elif request.method == 'DELETE':
-        try:
+        # ==========================================================
+        # MÉTODO DELETE: EXCLUIR INDICADOR
+        # ==========================================================
+
+        elif request.method == 'DELETE':
+
             db_session.delete(indicador)
             db_session.commit()
-            return jsonify({"mensagem": f"Indicador ID '{id_indicador}' deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar indicador: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": f"Indicador ID '{id_indicador}' deletado com sucesso!"
+            }), 200
+
+    except Exception:
+
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar indicador financeiro."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar indicador financeiro."
+        }), 500
+
+
 
 
 @app.route('/historicos_investimentos', methods=['GET', 'POST'])
 @jwt_required()
 def api_historicos_investimentos():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
+
+    try:
+        # ==========================================================
+        # 1. IDENTIFICAÇÃO DO USUÁRIO
+        # ==========================================================
+
+        usuario_id = get_jwt_identity()
+
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario:
+            return jsonify({
+                "erro": "Usuário não encontrado."
+            }), 404
+
+        # Verifica se o usuário é administrador.
+        eh_admin = usuario.perfil == "admin"
+
+        # ==========================================================
+        # MÉTODO POST: REGISTRAR HISTÓRICO
+        # ==========================================================
+
+        if request.method == 'POST':
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
+
+            # 2. VALIDANDO O ID DO INVESTIMENTO
+
             fk_id_investimento = dados.get('fk_id_investimento')
-            valor_atual = dados.get('valor_atual')
-            valor_investido = dados.get('valor_investido')
 
-            if not all([fk_id_investimento, valor_atual is not None, valor_investido is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_investimento', 'valor_atual' e 'valor_investido'."}), 400
+            try:
+                fk_id_investimento = int(fk_id_investimento)
 
-            investimento = db_session.query(Investimento).filter_by(id_investimento=fk_id_investimento).first()
+                if fk_id_investimento <= 0:
+                    raise ValueError
+
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "Informe um ID de investimento válido."
+                }), 400
+
+            # 3. LOCALIZANDO O INVESTIMENTO
+
+            investimento = db_session.query(Investimento).filter(
+                Investimento.id_investimento == fk_id_investimento
+            ).first()
+
             if not investimento:
-                return jsonify({"erro": f"Investimento ID '{fk_id_investimento}' não encontrado."}), 404
+                return jsonify({
+                    "erro": "Investimento não encontrado."
+                }), 404
 
-            # Busca o último registro para definir valor_anterior automaticamente (se não for enviado)
-            ultimo_hist = db_session.query(Historico_investimento).filter_by(
-                fk_id_investimento=fk_id_investimento
-            ).order_by(Historico_investimento.id_historico_investimento.desc()).first()
+            # 4. VERIFICANDO A PROPRIEDADE
 
-            valor_anterior = (
-                float(dados['valor_anterior'])
-                if dados.get('valor_anterior') is not None
-                else (float(ultimo_hist.valor_atual) if ultimo_hist else float(valor_investido))
+            if not eh_admin and investimento.fk_id_usuario != usuario.id_usuario:
+                return jsonify({
+                    "erro": "Acesso negado. Este investimento não pertence ao usuário."
+                }), 403
+
+            # 5. VALIDANDO OS VALORES
+
+            def converter_valor_historico(valor, campo, minimo=None):
+
+                try:
+                    numero = Decimal(str(valor))
+
+                    if not numero.is_finite():
+                        raise ValueError
+
+                    if minimo is not None and numero < minimo:
+                        raise ValueError
+
+                    return numero.quantize(Decimal("0.01"))
+
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValueError(
+                        f"O campo '{campo}' possui um valor inválido."
+                    )
+
+            valor_atual = converter_valor_historico(
+                dados.get('valor_atual'),
+                'valor_atual',
+                Decimal("0")
             )
 
-            v_atual = float(valor_atual)
-            v_investido = float(valor_investido)
-            lucro = round(v_atual - v_investido, 2)
-            rentabilidade = round((lucro / v_investido) * 100, 2) if v_investido > 0 else 0.0
+            valor_investido = converter_valor_historico(
+                dados.get('valor_investido'),
+                'valor_investido',
+                Decimal("0.01")
+            )
+
+            # 6. BUSCANDO O HISTÓRICO ANTERIOR
+
+            ultimo_hist = db_session.query(
+                Historico_investimento
+            ).filter(
+                Historico_investimento.fk_id_investimento == fk_id_investimento
+            ).order_by(
+                Historico_investimento.data_registro.desc(),
+                Historico_investimento.id_historico_investimento.desc()
+            ).first()
+
+            # O primeiro histórico utiliza o valor investido como referência.
+            valor_anterior = (
+                Decimal(str(ultimo_hist.valor_atual))
+                if ultimo_hist
+                else valor_investido
+            )
+
+            # 7. CALCULANDO LUCRO E RENTABILIDADE
+
+            lucro = (valor_atual - valor_investido).quantize(
+                Decimal("0.01")
+            )
+
+            rentabilidade = (
+                (lucro / valor_investido) * Decimal("100")
+            ).quantize(Decimal("0.01"))
+
+            # 8. CRIANDO O REGISTRO
 
             novo_hist = Historico_investimento(
                 fk_id_investimento=fk_id_investimento,
-                valor_atual=v_atual,
+                valor_atual=valor_atual,
                 valor_anterior=valor_anterior,
-                valor_investido=v_investido,
-                lucro=dados.get('lucro') if dados.get('lucro') is not None else lucro,
-                rentabilidade_percentual=(
-                    dados.get('rentabilidade_percentual')
-                    if dados.get('rentabilidade_percentual') is not None
-                    else rentabilidade
-                )
+                valor_investido=valor_investido,
+                lucro=lucro,
+                rentabilidade_percentual=rentabilidade
             )
 
             db_session.add(novo_hist)
@@ -2414,244 +3615,926 @@ def api_historicos_investimentos():
             return jsonify({
                 "mensagem": "Histórico de investimento registrado com sucesso!",
                 "id_historico_investimento": novo_hist.id_historico_investimento,
+                "fk_id_investimento": novo_hist.fk_id_investimento,
                 "valor_atual": float(novo_hist.valor_atual),
                 "valor_anterior": float(novo_hist.valor_anterior),
                 "valor_investido": float(novo_hist.valor_investido),
                 "lucro": float(novo_hist.lucro),
-                "rentabilidade_percentual": float(novo_hist.rentabilidade_percentual),
-                "data_registro": novo_hist.data_registro.isoformat() if novo_hist.data_registro else None
+                "rentabilidade_percentual": float(
+                    novo_hist.rentabilidade_percentual
+                ),
+                "data_registro": (
+                    novo_hist.data_registro.isoformat()
+                    if novo_hist.data_registro else None
+                )
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao registrar histórico: {str(e)}"}), 500
+        # ==========================================================
+        # MÉTODO GET: LISTAR HISTÓRICOS
+        # ==========================================================
 
-    # GET: Listagem paginada
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    fk_id_investimento = request.args.get('fk_id_investimento', type=int)
+        # 9. PAGINAÇÃO
 
-    try:
-        query = db_session.query(Historico_investimento)
-        if fk_id_investimento:
-            query = query.filter_by(fk_id_investimento=fk_id_investimento)
+        page = request.args.get('page', default=1, type=int)
+        per_page = 10
+
+        if page is None or page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+        offset = (page - 1) * per_page
+
+        # 10. CONSULTA DOS HISTÓRICOS
+
+        query = db_session.query(
+            Historico_investimento
+        ).join(
+            Investimento,
+            Historico_investimento.fk_id_investimento ==
+            Investimento.id_investimento
+        )
+
+        # Usuários comuns só visualizam os próprios históricos.
+        if not eh_admin:
+            query = query.filter(
+                Investimento.fk_id_usuario == usuario.id_usuario
+            )
+
+        # Filtro opcional por investimento.
+        fk_id_investimento = request.args.get(
+            'fk_id_investimento',
+            type=int
+        )
+
+        if request.args.get('fk_id_investimento') is not None:
+
+            if fk_id_investimento is None or fk_id_investimento <= 0:
+                return jsonify({
+                    "erro": "ID de investimento inválido."
+                }), 400
+
+            query = query.filter(
+                Historico_investimento.fk_id_investimento ==
+                fk_id_investimento
+            )
+
+        # 11. CONTAGEM E ORDENAÇÃO
 
         total = query.count()
-        resultados = query.order_by(Historico_investimento.data_registro.desc()).offset((page - 1) * per_page).limit(per_page).all()
 
-        lista = [{
-            "id_historico_investimento": h.id_historico_investimento,
-            "fk_id_investimento": h.fk_id_investimento,
-            "valor_atual": float(h.valor_atual),
-            "valor_anterior": float(h.valor_anterior),
-            "valor_investido": float(h.valor_investido),
-            "lucro": float(h.lucro),
-            "rentabilidade_percentual": float(h.rentabilidade_percentual),
-            "data_registro": h.data_registro.isoformat() if h.data_registro else None
-        } for h in resultados]
+        total_pages = (total + per_page - 1) // per_page
+
+        resultados = query.order_by(
+            Historico_investimento.data_registro.desc(),
+            Historico_investimento.id_historico_investimento.desc()
+        ).offset(
+            offset
+        ).limit(
+            per_page
+        ).all()
+
+        # 12. ORGANIZAÇÃO DOS RESULTADOS
+
+        lista = []
+
+        for h in resultados:
+
+            lista.append({
+                "id_historico_investimento": h.id_historico_investimento,
+                "fk_id_investimento": h.fk_id_investimento,
+                "valor_atual": float(h.valor_atual),
+                "valor_anterior": float(h.valor_anterior),
+                "valor_investido": float(h.valor_investido),
+                "lucro": float(h.lucro),
+                "rentabilidade_percentual": float(
+                    h.rentabilidade_percentual
+                ),
+                "data_registro": (
+                    h.data_registro.isoformat()
+                    if h.data_registro else None
+                )
+            })
 
         return jsonify({
             "historicos_investimentos": lista,
             "current_page": page,
-            "total_pages": (total + per_page - 1) // per_page,
+            "per_page": per_page,
+            "total_pages": total_pages,
             "total_registros": total
         }), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar históricos: {str(e)}"}), 500
+
+    except ValueError as e:
+
+        db_session.rollback()
+
+        return jsonify({
+            "erro": str(e)
+        }), 400
+
+    except Exception:
+
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar históricos de investimentos."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao processar históricos de investimentos."
+        }), 500
+
+
 
 
 @app.route('/historicos_investimentos/<int:id_hist>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_historico_investimento(id_hist):
-    hist = db_session.query(Historico_investimento).filter_by(id_historico_investimento=id_hist).first()
-    if not hist:
-        return jsonify({"erro": "Histórico não encontrado."}), 404
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
-            for campo in ['valor_atual', 'valor_anterior', 'valor_investido', 'lucro', 'rentabilidade_percentual']:
-                if campo in dados and dados[campo] is not None:
-                    setattr(hist, campo, dados[campo])
+    try:
+        # ==========================================================
+        # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+        # ==========================================================
+
+        usuario_id = get_jwt_identity()
+
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario:
+            return jsonify({
+                "erro": "Usuário não encontrado."
+            }), 404
+
+        eh_admin = usuario.perfil == "admin"
+
+        # ==========================================================
+        # 2. LOCALIZANDO O HISTÓRICO
+        # ==========================================================
+
+        hist = db_session.query(
+            Historico_investimento
+        ).filter_by(
+            id_historico_investimento=id_hist
+        ).first()
+
+        if not hist:
+            return jsonify({
+                "erro": "Histórico não encontrado."
+            }), 404
+
+        # ==========================================================
+        # 3. VERIFICANDO A PROPRIEDADE DO INVESTIMENTO
+        # ==========================================================
+
+        investimento = db_session.query(Investimento).filter(
+            Investimento.id_investimento == hist.fk_id_investimento
+        ).first()
+
+        if not investimento:
+            return jsonify({
+                "erro": "Investimento vinculado ao histórico não encontrado."
+            }), 404
+
+        if not eh_admin and investimento.fk_id_usuario != usuario.id_usuario:
+            return jsonify({
+                "erro": "Acesso negado. Este histórico não pertence ao usuário."
+            }), 403
+
+        # ==========================================================
+        # MÉTODO PUT: ATUALIZAR HISTÓRICO
+        # ==========================================================
+
+        if request.method == 'PUT':
+
+            # 4. RECEBENDO OS DADOS
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Informe os dados em um JSON válido."
+                }), 400
+
+            campos_permitidos = [
+                'valor_atual',
+                'valor_anterior',
+                'valor_investido'
+            ]
+
+            campos_recebidos = [
+                campo for campo in dados
+                if campo in campos_permitidos
+            ]
+
+            if not campos_recebidos:
+                return jsonify({
+                    "erro": "Nenhum campo válido foi informado para atualização."
+                }), 400
+
+            # 5. CONVERSÃO E VALIDAÇÃO DOS VALORES
+
+            def converter_valor(valor, campo, minimo=None):
+
+                try:
+                    numero = Decimal(str(valor))
+
+                    if not numero.is_finite():
+                        raise ValueError
+
+                    if minimo is not None and numero < minimo:
+                        raise ValueError
+
+                    return numero.quantize(Decimal("0.01"))
+
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValueError(
+                        f"O campo '{campo}' possui um valor inválido."
+                    )
+
+            valores = {
+                'valor_atual': Decimal(str(hist.valor_atual)),
+                'valor_anterior': Decimal(str(hist.valor_anterior)),
+                'valor_investido': Decimal(str(hist.valor_investido))
+            }
+
+            for campo in campos_recebidos:
+
+                if dados[campo] is None:
+                    return jsonify({
+                        "erro": f"O campo '{campo}' não pode ser nulo."
+                    }), 400
+
+                minimo = (
+                    Decimal("0.01")
+                    if campo == 'valor_investido'
+                    else Decimal("0")
+                )
+
+                valores[campo] = converter_valor(
+                    dados[campo],
+                    campo,
+                    minimo
+                )
+
+            # 6. RECALCULANDO LUCRO E RENTABILIDADE
+
+            lucro = (
+                valores['valor_atual'] -
+                valores['valor_investido']
+            ).quantize(Decimal("0.01"))
+
+            rentabilidade = (
+                (lucro / valores['valor_investido']) *
+                Decimal("100")
+            ).quantize(Decimal("0.01"))
+
+            # 7. APLICANDO AS ALTERAÇÕES
+
+            hist.valor_atual = valores['valor_atual']
+            hist.valor_anterior = valores['valor_anterior']
+            hist.valor_investido = valores['valor_investido']
+            hist.lucro = lucro
+            hist.rentabilidade_percentual = rentabilidade
+
+            # 8. SALVANDO NO BANCO
 
             db_session.commit()
-            return jsonify({"mensagem": "Histórico atualizado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
+            return jsonify({
+                "mensagem": "Histórico atualizado com sucesso!",
+                "id_historico_investimento": hist.id_historico_investimento,
+                "fk_id_investimento": hist.fk_id_investimento,
+                "valor_atual": float(hist.valor_atual),
+                "valor_anterior": float(hist.valor_anterior),
+                "valor_investido": float(hist.valor_investido),
+                "lucro": float(hist.lucro),
+                "rentabilidade_percentual": float(
+                    hist.rentabilidade_percentual
+                ),
+                "data_registro": (
+                    hist.data_registro.isoformat()
+                    if hist.data_registro else None
+                )
+            }), 200
+
+        # ==========================================================
+        # MÉTODO DELETE: EXCLUIR HISTÓRICO
+        # ==========================================================
+
+        elif request.method == 'DELETE':
+
             db_session.delete(hist)
             db_session.commit()
-            return jsonify({"mensagem": "Histórico deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Histórico deletado com sucesso!",
+                "id_historico_investimento": id_hist
+            }), 200
+
+    except ValueError as e:
+
+        db_session.rollback()
+
+        return jsonify({
+            "erro": str(e)
+        }), 400
+
+    except Exception:
+
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar histórico de investimento."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar histórico de investimento."
+        }), 500
+
 
 @app.route('/historicos_carteiras', methods=['GET', 'POST'])
 @jwt_required()
 def api_historicos_carteiras():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
+
+    try:
+        # ==========================================================
+        # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+        # ==========================================================
+
+        usuario_id = get_jwt_identity()
+
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario:
+            return jsonify({
+                "erro": "Usuário não encontrado."
+            }), 404
+
+        eh_admin = usuario.perfil == "admin"
+
+        # ==========================================================
+        # MÉTODO POST: REGISTRAR HISTÓRICO DA CARTEIRA
+        # ==========================================================
+
+        if request.method == 'POST':
+
+            # 2. RECEBENDO OS DADOS
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({
+                    "erro": "JSON inválido ou malformado."
+                }), 400
+
             fk_id_investimento = dados.get('fk_id_investimento')
 
-            if not fk_id_investimento:
-                return jsonify({"erro": "O campo 'fk_id_investimento' é obrigatório."}), 400
+            try:
+                fk_id_investimento = int(fk_id_investimento)
 
-            investimento = db_session.query(Investimento).filter_by(id_investimento=fk_id_investimento).first()
+                if fk_id_investimento <= 0:
+                    raise ValueError
+
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "Informe um ID de investimento válido."
+                }), 400
+
+            # 3. LOCALIZANDO O INVESTIMENTO
+
+            investimento = db_session.query(Investimento).filter(
+                Investimento.id_investimento == fk_id_investimento
+            ).first()
+
             if not investimento:
-                return jsonify({"erro": f"Investimento ID '{fk_id_investimento}' não encontrado."}), 404
+                return jsonify({
+                    "erro": "Investimento não encontrado."
+                }), 404
 
-            # Se os valores não forem enviados manualmente, calcula consolidando ações + renda fixa
-            if any(dados.get(k) is None for k in ['valor_total', 'total_acoes', 'lucro_total', 'rentabilidade_total']):
-                acoes = db_session.query(Investimento_acao, Empresa).join(
-                    Empresa, Investimento_acao.fk_id_empresa == Empresa.id_empresa
-                ).filter(Investimento_acao.fk_id_investimento == fk_id_investimento).all()
+            # 4. VERIFICANDO A PROPRIEDADE
 
-                rendas = db_session.query(Renda_fixa).filter_by(fk_id_investimento=fk_id_investimento).all()
+            if not eh_admin and investimento.fk_id_usuario != usuario.id_usuario:
+                return jsonify({
+                    "erro": "Acesso negado. Este investimento não pertence ao usuário."
+                }), 403
 
-                qtd_total_acoes = 0.0
-                custo_total_acoes = 0.0
-                valor_atual_acoes = 0.0
+            # 5. FUNÇÃO DE CONVERSÃO NUMÉRICA
 
-                for inv_acao, emp in acoes:
-                    qtd = float(inv_acao.num_acoes)
-                    preco_compra = float(inv_acao.preco_acao)
-                    preco_hoje = obter_preco_atual(emp.ticker) or preco_compra
+            def converter_decimal(valor, campo):
 
-                    qtd_total_acoes += qtd
-                    custo_total_acoes += qtd * preco_compra
-                    valor_atual_acoes += qtd * preco_hoje
+                try:
+                    numero = Decimal(str(valor))
 
-                custo_total_rf = sum(float(rf.valor_investido) for rf in rendas)
-                valor_atual_rf = sum(float(rf.valor_final) for rf in rendas)
+                    if not numero.is_finite():
+                        raise ValueError
 
-                total_investido = custo_total_acoes + custo_total_rf
-                valor_total_calc = round(valor_atual_acoes + valor_atual_rf, 2)
-                lucro_total_calc = round(valor_total_calc - total_investido, 2)
-                rentabilidade_calc = round((lucro_total_calc / total_investido) * 100, 2) if total_investido > 0 else 0.0
-            else:
-                valor_total_calc = dados['valor_total']
-                qtd_total_acoes = dados['total_acoes']
-                lucro_total_calc = dados['lucro_total']
-                rentabilidade_calc = dados['rentabilidade_total']
+                    return numero
+
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValueError(
+                        f"Valor inválido encontrado no campo '{campo}'."
+                    )
+
+            # ======================================================
+            # 6. CONSOLIDANDO OS INVESTIMENTOS EM AÇÕES
+            # ======================================================
+
+            acoes = db_session.query(
+                Investimento_acao,
+                Empresa
+            ).join(
+                Empresa,
+                Investimento_acao.fk_id_empresa == Empresa.id_empresa
+            ).filter(
+                Investimento_acao.fk_id_investimento == fk_id_investimento
+            ).all()
+
+            qtd_total_acoes = Decimal("0")
+            custo_total_acoes = Decimal("0")
+            valor_atual_acoes = Decimal("0")
+
+            for inv_acao, emp in acoes:
+
+                qtd = converter_decimal(
+                    inv_acao.num_acoes,
+                    'num_acoes'
+                )
+
+                preco_compra = converter_decimal(
+                    inv_acao.preco_acao,
+                    'preco_acao'
+                )
+
+                if qtd < 0 or preco_compra < 0:
+                    raise ValueError(
+                        "Quantidade de ações e preço de compra não podem ser negativos."
+                    )
+
+                # Busca o preço atual no Yahoo Finance.
+                # Se a consulta falhar, utiliza o preço de compra
+                # como referência, sem interromper a consolidação.
+
+                try:
+                    preco_yahoo = obter_preco_atual(emp.ticker)
+
+                    if preco_yahoo is None:
+                        preco_hoje = preco_compra
+                    else:
+                        preco_hoje = converter_decimal(
+                            preco_yahoo,
+                            'preco_atual'
+                        )
+
+                        if preco_hoje < 0:
+                            preco_hoje = preco_compra
+
+                except Exception:
+                    app.logger.exception(
+                        "Falha ao consultar cotação de %s.",
+                        emp.ticker
+                    )
+                    preco_hoje = preco_compra
+
+                qtd_total_acoes += qtd
+                custo_total_acoes += qtd * preco_compra
+                valor_atual_acoes += qtd * preco_hoje
+
+            # ======================================================
+            # 7. CONSOLIDANDO OS INVESTIMENTOS EM RENDA FIXA
+            # ======================================================
+
+            rendas = db_session.query(
+                Renda_fixa
+            ).filter_by(
+                fk_id_investimento=fk_id_investimento
+            ).all()
+
+            custo_total_rf = Decimal("0")
+            valor_atual_rf = Decimal("0")
+
+            for rf in rendas:
+
+                valor_investido = converter_decimal(
+                    rf.valor_investido,
+                    'valor_investido'
+                )
+
+                valor_final = converter_decimal(
+                    rf.valor_final,
+                    'valor_final'
+                )
+
+                if valor_investido < 0 or valor_final < 0:
+                    raise ValueError(
+                        "Os valores de renda fixa não podem ser negativos."
+                    )
+
+                custo_total_rf += valor_investido
+                valor_atual_rf += valor_final
+
+            # ======================================================
+            # 8. CALCULANDO O RESULTADO CONSOLIDADO
+            # ======================================================
+
+            total_investido = (
+                custo_total_acoes + custo_total_rf
+            )
+
+            valor_total_calc = (
+                valor_atual_acoes + valor_atual_rf
+            ).quantize(Decimal("0.01"))
+
+            lucro_total_calc = (
+                valor_total_calc - total_investido
+            ).quantize(Decimal("0.01"))
+
+            rentabilidade_calc = (
+                (lucro_total_calc / total_investido) * Decimal("100")
+                if total_investido > 0
+                else Decimal("0")
+            ).quantize(Decimal("0.01"))
+
+            qtd_total_acoes = qtd_total_acoes.quantize(
+                Decimal("0.01")
+            )
+
+            # ======================================================
+            # 9. REGISTRANDO O HISTÓRICO
+            # ======================================================
 
             novo_hist_carteira = Historico_carteira(
                 fk_id_investimento=fk_id_investimento,
-                valor_total=dados.get('valor_total') if dados.get('valor_total') is not None else valor_total_calc,
-                total_acoes=dados.get('total_acoes') if dados.get('total_acoes') is not None else round(qtd_total_acoes, 2),
-                lucro_total=dados.get('lucro_total') if dados.get('lucro_total') is not None else lucro_total_calc,
-                rentabilidade_total=(
-                    dados.get('rentabilidade_total')
-                    if dados.get('rentabilidade_total') is not None
-                    else rentabilidade_calc
-                )
+                valor_total=valor_total_calc,
+                total_acoes=qtd_total_acoes,
+                lucro_total=lucro_total_calc,
+                rentabilidade_total=rentabilidade_calc
             )
 
             db_session.add(novo_hist_carteira)
             db_session.commit()
 
+            # ======================================================
+            # 10. RETORNANDO OS RESULTADOS
+            # ======================================================
+
             return jsonify({
                 "mensagem": "Histórico da carteira consolidado com sucesso!",
                 "id_historico_carteira": novo_hist_carteira.id_historico_carteira,
+                "fk_id_investimento": fk_id_investimento,
                 "valor_total": float(novo_hist_carteira.valor_total),
                 "total_acoes": float(novo_hist_carteira.total_acoes),
                 "lucro_total": float(novo_hist_carteira.lucro_total),
-                "rentabilidade_total": float(novo_hist_carteira.rentabilidade_total),
-                "data_registro": novo_hist_carteira.data_registro.isoformat() if novo_hist_carteira.data_registro else None
+                "rentabilidade_total": float(
+                    novo_hist_carteira.rentabilidade_total
+                ),
+                "data_registro": (
+                    novo_hist_carteira.data_registro.isoformat()
+                    if novo_hist_carteira.data_registro else None
+                )
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao consolidar carteira: {str(e)}"}), 500
+        # ==========================================================
+        # MÉTODO GET: LISTAR HISTÓRICOS DE CARTEIRAS
+        # ==========================================================
 
-    # GET: Listagem paginada
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    fk_id_investimento = request.args.get('fk_id_investimento', type=int)
+        # 11. PAGINAÇÃO
 
-    try:
-        query = db_session.query(Historico_carteira)
-        if fk_id_investimento:
-            query = query.filter_by(fk_id_investimento=fk_id_investimento)
+        page = request.args.get('page', default=1, type=int)
+        per_page = 10
+
+        if page is None or page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+        offset = (page - 1) * per_page
+
+        # 12. CONSULTA DOS HISTÓRICOS
+
+        query = db_session.query(
+            Historico_carteira
+        ).join(
+            Investimento,
+            Historico_carteira.fk_id_investimento ==
+            Investimento.id_investimento
+        )
+
+        # Usuários comuns consultam somente suas carteiras.
+        if not eh_admin:
+            query = query.filter(
+                Investimento.fk_id_usuario == usuario.id_usuario
+            )
+
+        # 13. FILTRO OPCIONAL POR INVESTIMENTO
+
+        fk_id_investimento = request.args.get(
+            'fk_id_investimento',
+            type=int
+        )
+
+        if request.args.get('fk_id_investimento') is not None:
+
+            if fk_id_investimento is None or fk_id_investimento <= 0:
+                return jsonify({
+                    "erro": "ID de investimento inválido."
+                }), 400
+
+            query = query.filter(
+                Historico_carteira.fk_id_investimento ==
+                fk_id_investimento
+            )
+
+        # 14. CONTAGEM E ORDENAÇÃO
 
         total = query.count()
-        resultados = query.order_by(Historico_carteira.data_registro.desc()).offset((page - 1) * per_page).limit(per_page).all()
 
-        lista = [{
-            "id_historico_carteira": hc.id_historico_carteira,
-            "fk_id_investimento": hc.fk_id_investimento,
-            "valor_total": float(hc.valor_total),
-            "total_acoes": float(hc.total_acoes),
-            "lucro_total": float(hc.lucro_total),
-            "rentabilidade_total": float(hc.rentabilidade_total),
-            "data_registro": hc.data_registro.isoformat() if hc.data_registro else None
-        } for hc in resultados]
+        total_pages = (
+            (total + per_page - 1) // per_page
+        )
+
+        resultados = query.order_by(
+            Historico_carteira.data_registro.desc(),
+            Historico_carteira.id_historico_carteira.desc()
+        ).offset(
+            offset
+        ).limit(
+            per_page
+        ).all()
+
+        # 15. ORGANIZAÇÃO DOS RESULTADOS
+
+        lista = []
+
+        for hc in resultados:
+
+            lista.append({
+                "id_historico_carteira": hc.id_historico_carteira,
+                "fk_id_investimento": hc.fk_id_investimento,
+                "valor_total": float(hc.valor_total),
+                "total_acoes": float(hc.total_acoes),
+                "lucro_total": float(hc.lucro_total),
+                "rentabilidade_total": float(
+                    hc.rentabilidade_total
+                ),
+                "data_registro": (
+                    hc.data_registro.isoformat()
+                    if hc.data_registro else None
+                )
+            })
 
         return jsonify({
             "historicos_carteiras": lista,
             "current_page": page,
-            "total_pages": (total + per_page - 1) // per_page,
+            "per_page": per_page,
+            "total_pages": total_pages,
             "total_registros": total
         }), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar históricos de carteira: {str(e)}"}), 500
+
+    except ValueError as e:
+
+        db_session.rollback()
+
+        return jsonify({
+            "erro": str(e)
+        }), 400
+
+    except Exception:
+
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar históricos de carteiras."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao processar históricos de carteiras."
+        }), 500
+
 
 
 @app.route('/historicos_carteiras/<int:id_hc>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_historico_carteira(id_hc):
-    hc = db_session.query(Historico_carteira).filter_by(id_historico_carteira=id_hc).first()
-    if not hc:
-        return jsonify({"erro": "Histórico de carteira não encontrado."}), 404
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
-            for campo in ['valor_total', 'total_acoes', 'lucro_total', 'rentabilidade_total']:
-                if campo in dados and dados[campo] is not None:
-                    setattr(hc, campo, dados[campo])
+    try:
+        # ==========================================================
+        # 1. IDENTIFICAÇÃO E AUTORIZAÇÃO
+        # ==========================================================
+
+        usuario_id = get_jwt_identity()
+
+        usuario = db_session.query(Usuario).filter(
+            Usuario.id_usuario == int(usuario_id)
+        ).first()
+
+        if not usuario:
+            return jsonify({
+                "erro": "Usuário não encontrado."
+            }), 404
+
+        eh_admin = usuario.perfil == "admin"
+
+        # ==========================================================
+        # 2. LOCALIZANDO O HISTÓRICO
+        # ==========================================================
+
+        hc = db_session.query(
+            Historico_carteira
+        ).filter_by(
+            id_historico_carteira=id_hc
+        ).first()
+
+        if not hc:
+            return jsonify({
+                "erro": "Histórico de carteira não encontrado."
+            }), 404
+
+        # ==========================================================
+        # 3. VERIFICANDO A PROPRIEDADE DA CARTEIRA
+        # ==========================================================
+
+        investimento = db_session.query(Investimento).filter(
+            Investimento.id_investimento == hc.fk_id_investimento
+        ).first()
+
+        if not investimento:
+            return jsonify({
+                "erro": "Investimento vinculado ao histórico não encontrado."
+            }), 404
+
+        if not eh_admin and investimento.fk_id_usuario != usuario.id_usuario:
+            return jsonify({
+                "erro": "Acesso negado. Este histórico não pertence ao usuário."
+            }), 403
+
+        # ==========================================================
+        # MÉTODO PUT: ATUALIZAR HISTÓRICO
+        # ==========================================================
+
+        if request.method == 'PUT':
+
+            # 4. RECEBENDO OS DADOS
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Informe os dados em um JSON válido."
+                }), 400
+
+            # 5. CAMPOS PERMITIDOS
+
+            campos_permitidos = [
+                'valor_total',
+                'total_acoes',
+                'lucro_total',
+                'rentabilidade_total'
+            ]
+
+            campos_recebidos = [
+                campo for campo in dados
+                if campo in campos_permitidos
+            ]
+
+            if not campos_recebidos:
+                return jsonify({
+                    "erro": "Nenhum campo válido foi informado para atualização."
+                }), 400
+
+            # 6. VALIDANDO OS VALORES
+
+            valores_convertidos = {}
+
+            for campo in campos_recebidos:
+
+                valor = dados[campo]
+
+                if valor is None:
+                    return jsonify({
+                        "erro": f"O campo '{campo}' não pode ser nulo."
+                    }), 400
+
+                try:
+                    numero = Decimal(str(valor))
+
+                    if not numero.is_finite():
+                        raise ValueError
+
+                    # Valores monetários e quantidade de ações
+                    # não podem ser negativos.
+                    if campo in ['valor_total', 'total_acoes'] and numero < 0:
+                        return jsonify({
+                            "erro": f"O campo '{campo}' não pode ser negativo."
+                        }), 400
+
+                    valores_convertidos[campo] = numero.quantize(
+                        Decimal("0.01")
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": f"O campo '{campo}' deve possuir um valor numérico válido."
+                    }), 400
+
+            # 7. APLICANDO AS ALTERAÇÕES
+
+            for campo, valor in valores_convertidos.items():
+                setattr(hc, campo, valor)
+
+            # 8. SALVANDO NO BANCO
 
             db_session.commit()
-            return jsonify({"mensagem": "Histórico de carteira atualizado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
+            return jsonify({
+                "mensagem": "Histórico de carteira atualizado com sucesso!",
+                "id_historico_carteira": hc.id_historico_carteira,
+                "fk_id_investimento": hc.fk_id_investimento,
+                "valor_total": float(hc.valor_total),
+                "total_acoes": float(hc.total_acoes),
+                "lucro_total": float(hc.lucro_total),
+                "rentabilidade_total": float(hc.rentabilidade_total),
+                "data_registro": (
+                    hc.data_registro.isoformat()
+                    if hc.data_registro else None
+                )
+            }), 200
+
+        # ==========================================================
+        # MÉTODO DELETE: EXCLUIR HISTÓRICO
+        # ==========================================================
+
+        elif request.method == 'DELETE':
+
             db_session.delete(hc)
             db_session.commit()
-            return jsonify({"mensagem": "Histórico de carteira deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Histórico de carteira deletado com sucesso!",
+                "id_historico_carteira": id_hc
+            }), 200
+
+    except ValueError as e:
+
+        db_session.rollback()
+
+        return jsonify({
+            "erro": str(e)
+        }), 400
+
+    except Exception:
+
+        db_session.rollback()
+
+        app.logger.exception(
+            "Erro ao gerenciar histórico de carteira."
+        )
+
+        return jsonify({
+            "erro": "Erro interno ao gerenciar histórico de carteira."
+        }), 500
 
 @app.route('/simulacoes', methods=['GET', 'POST'])
 @jwt_required()
 def api_simulacoes():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
+    try:
+        # 1. IDENTIFICAR O USUÁRIO PELO TOKEN JWT
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. POST: CRIAR SIMULAÇÃO
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
             nome_simulacao = (dados.get('nome_simulacao') or '').strip()
             descricao = dados.get('descricao')
 
-            if not fk_id_usuario or not nome_simulacao:
-                return jsonify({"erro": "Os campos 'fk_id_usuario' e 'nome_simulacao' são obrigatórios."}), 400
+            if not nome_simulacao:
+                return jsonify({
+                    "erro": "O campo 'nome_simulacao' é obrigatório."
+                }), 400
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
+            if descricao is not None and not isinstance(descricao, str):
+                return jsonify({
+                    "erro": "O campo 'descricao' deve ser um texto."
+                }), 400
 
+            # O usuário da simulação é sempre o usuário autenticado.
+            # Não confiamos no fk_id_usuario enviado pelo cliente.
             nova_simulacao = Simulacao(
-                fk_id_usuario=fk_id_usuario,
+                fk_id_usuario=usuario_logado.id_usuario,
                 nome_simulacao=nome_simulacao,
                 descricao=descricao
             )
@@ -2665,32 +4548,68 @@ def api_simulacoes():
                 "fk_id_usuario": nova_simulacao.fk_id_usuario,
                 "nome_simulacao": nova_simulacao.nome_simulacao,
                 "descricao": nova_simulacao.descricao,
-                "data_criacao": nova_simulacao.data_criacao.isoformat() if nova_simulacao.data_criacao else None
+                "data_criacao": (
+                    nova_simulacao.data_criacao.isoformat()
+                    if nova_simulacao.data_criacao else None
+                )
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao criar simulação: {str(e)}"}), 500
+        # 3. GET: LISTAR SIMULAÇÕES
+        page = request.args.get('page', 1, type=int)
+        per_page = 10
 
-    # GET: Listagem paginada (com filtro opcional por usuário)
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+        if page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
 
-    try:
         query = db_session.query(Simulacao)
-        if fk_id_usuario:
-            query = query.filter_by(fk_id_usuario=fk_id_usuario)
 
+        # Administrador pode consultar todas as simulações.
+        if usuario_logado.perfil == "admin":
+
+            # O administrador pode filtrar por usuário.
+            fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+
+            if fk_id_usuario is not None:
+                if fk_id_usuario <= 0:
+                    return jsonify({
+                        "erro": "ID de usuário inválido."
+                    }), 400
+
+                query = query.filter(
+                    Simulacao.fk_id_usuario == fk_id_usuario
+                )
+
+        else:
+            # Usuário comum consulta somente as próprias simulações.
+            query = query.filter(
+                Simulacao.fk_id_usuario == usuario_logado.id_usuario
+            )
+
+        # 4. PAGINAÇÃO E ORDENAÇÃO
         total = query.count()
-        resultados = query.order_by(Simulacao.data_criacao.desc()).offset((page - 1) * per_page).limit(per_page).all()
+
+        resultados = (
+            query
+            .order_by(
+                Simulacao.data_criacao.desc(),
+                Simulacao.id_simulacao.desc()
+            )
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
 
         lista = [{
             "id_simulacao": s.id_simulacao,
             "fk_id_usuario": s.fk_id_usuario,
             "nome_simulacao": s.nome_simulacao,
             "descricao": s.descricao,
-            "data_criacao": s.data_criacao.isoformat() if s.data_criacao else None
+            "data_criacao": (
+                s.data_criacao.isoformat()
+                if s.data_criacao else None
+            )
         } for s in resultados]
 
         return jsonify({
@@ -2699,48 +4618,108 @@ def api_simulacoes():
             "total_pages": (total + per_page - 1) // per_page,
             "total_registros": total
         }), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar simulações: {str(e)}"}), 500
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao processar simulações.")
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar as simulações."
+        }), 500
 
 
 @app.route('/simulacoes/<int:id_simulacao>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_simulacao(id_simulacao):
-    simulacao = db_session.query(Simulacao).filter_by(id_simulacao=id_simulacao).first()
-    if not simulacao:
-        return jsonify({"erro": "Simulação não encontrada."}), 404
+    try:
+        # 1. IDENTIFICAR O USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
 
-            if 'nome_simulacao' in dados and dados['nome_simulacao']:
-                simulacao.nome_simulacao = dados['nome_simulacao'].strip()
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. BUSCAR A SIMULAÇÃO
+        simulacao = db_session.query(Simulacao).filter_by(
+            id_simulacao=id_simulacao
+        ).first()
+
+        if not simulacao:
+            return jsonify({"erro": "Simulação não encontrada."}), 404
+
+        # 3. VERIFICAR A PROPRIEDADE
+        if (
+            usuario_logado.perfil != "admin"
+            and simulacao.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Acesso negado. Você só pode gerenciar suas próprias simulações."
+            }), 403
+
+        # 4. PUT: ATUALIZAR SIMULAÇÃO
+        if request.method == 'PUT':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Envie um JSON válido com os dados para atualização."
+                }), 400
+
+            # Atualizar nome da simulação
+            if 'nome_simulacao' in dados:
+                nome = dados['nome_simulacao']
+
+                if not isinstance(nome, str) or not nome.strip():
+                    return jsonify({
+                        "erro": "O nome da simulação não pode ser vazio."
+                    }), 400
+
+                simulacao.nome_simulacao = nome.strip()
+
+            # Atualizar descrição
             if 'descricao' in dados:
-                simulacao.descricao = dados['descricao']
+                descricao = dados['descricao']
+
+                if descricao is not None and not isinstance(descricao, str):
+                    return jsonify({
+                        "erro": "A descrição deve ser um texto."
+                    }), 400
+
+                simulacao.descricao = descricao
 
             db_session.commit()
+
             return jsonify({
                 "mensagem": "Simulação atualizada com sucesso!",
                 "id_simulacao": simulacao.id_simulacao,
+                "fk_id_usuario": simulacao.fk_id_usuario,
                 "nome_simulacao": simulacao.nome_simulacao,
-                "descricao": simulacao.descricao
+                "descricao": simulacao.descricao,
+                "data_criacao": (
+                    simulacao.data_criacao.isoformat()
+                    if simulacao.data_criacao else None
+                )
             }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar simulação: {str(e)}"}), 500
+        # 5. DELETE: EXCLUIR SIMULAÇÃO
+        elif request.method == 'DELETE':
 
-    elif request.method == 'DELETE':
-        try:
             db_session.delete(simulacao)
             db_session.commit()
-            return jsonify({"mensagem": "Simulação deletada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar simulação: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Simulação deletada com sucesso!"
+            }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar simulação.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao gerenciar a simulação."
+        }), 500
 
 
 
@@ -2748,69 +4727,254 @@ def gerenciar_simulacao(id_simulacao):
 @app.route('/itens_simulacoes', methods=['GET', 'POST'])
 @jwt_required()
 def api_itens_simulacoes():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    try:
+        # 1. IDENTIFICAR O USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. FUNÇÃO PARA VALIDAR VALORES NUMÉRICOS
+        def converter_decimal(valor, campo, casas=2, minimo=0):
+            try:
+                numero = Decimal(str(valor))
+            except (InvalidOperation, ValueError, TypeError):
+                raise ValueError(
+                    f"O campo '{campo}' deve conter um valor numérico válido."
+                )
+
+            if not numero.is_finite():
+                raise ValueError(
+                    f"O campo '{campo}' possui um valor inválido."
+                )
+
+            if numero < Decimal(str(minimo)):
+                raise ValueError(
+                    f"O campo '{campo}' não pode ser menor que {minimo}."
+                )
+
+            formato = Decimal("1").scaleb(-casas)
+
+            return numero.quantize(
+                formato,
+                rounding=ROUND_HALF_UP
+            )
+
+        # =====================================================
+        # POST: ADICIONAR ITEM À SIMULAÇÃO
+        # =====================================================
+        if request.method == 'POST':
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
             fk_id_simulacao = dados.get('fk_id_simulacao')
-            tipo_ativo = (dados.get('tipo_ativo') or '').strip()
+            tipo_ativo = dados.get('tipo_ativo')
             valor_investido = dados.get('valor_investido')
 
-            if not all([fk_id_simulacao, tipo_ativo, valor_investido is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_simulacao', 'tipo_ativo' e 'valor_investido'."}), 400
+            if not fk_id_simulacao or not tipo_ativo or valor_investido is None:
+                return jsonify({
+                    "erro": "Campos obrigatórios: 'fk_id_simulacao', 'tipo_ativo' e 'valor_investido'."
+                }), 400
 
-            simulacao = db_session.query(Simulacao).filter_by(id_simulacao=fk_id_simulacao).first()
+            if not isinstance(tipo_ativo, str) or not tipo_ativo.strip():
+                return jsonify({
+                    "erro": "O campo 'tipo_ativo' deve ser um texto válido."
+                }), 400
+
+            # 3. VALIDAR A SIMULAÇÃO
+            simulacao = db_session.query(Simulacao).filter_by(
+                id_simulacao=fk_id_simulacao
+            ).first()
+
             if not simulacao:
-                return jsonify({"erro": f"Simulação ID '{fk_id_simulacao}' não encontrada."}), 404
+                return jsonify({
+                    "erro": "Simulação não encontrada."
+                }), 404
 
-            # Verifica empresa opcional (por ID ou Ticker)
+            # Usuário comum só pode adicionar itens às próprias simulações.
+            if (
+                usuario_logado.perfil != "admin"
+                and simulacao.fk_id_usuario != usuario_logado.id_usuario
+            ):
+                return jsonify({
+                    "erro": "Acesso negado. Você só pode adicionar itens às suas próprias simulações."
+                }), 403
+
+            # 4. VALIDAR VALOR INVESTIDO
+            v_inv = converter_decimal(
+                valor_investido,
+                "valor_investido",
+                casas=2,
+                minimo="0.01"
+            )
+
+            # 5. IDENTIFICAR EMPRESA OPCIONAL
             fk_id_empresa = dados.get('fk_id_empresa')
-            ticker = (dados.get('ticker') or '').strip().upper().replace('.SA', '')
+            ticker = (dados.get('ticker') or '').strip().upper()
+
+            if ticker.endswith('.SA'):
+                ticker = ticker[:-3]
+
             empresa = None
 
-            if fk_id_empresa:
-                empresa = db_session.query(Empresa).filter_by(id_empresa=fk_id_empresa).first()
-                if not empresa:
-                    return jsonify({"erro": f"Empresa ID '{fk_id_empresa}' não encontrada."}), 404
-            elif ticker:
-                empresa = db_session.query(Empresa).filter_by(ticker=ticker).first()
-                if empresa:
-                    fk_id_empresa = empresa.id_empresa
+            if fk_id_empresa is not None:
+                empresa = db_session.query(Empresa).filter_by(
+                    id_empresa=fk_id_empresa
+                ).first()
 
-            v_inv = float(valor_investido)
+                if not empresa:
+                    return jsonify({
+                        "erro": "Empresa não encontrada."
+                    }), 404
+
+            elif ticker:
+                empresa = db_session.query(Empresa).filter_by(
+                    ticker=ticker
+                ).first()
+
+                if not empresa:
+                    return jsonify({
+                        "erro": f"Empresa com ticker '{ticker}' não encontrada."
+                    }), 404
+
+            if empresa:
+                fk_id_empresa = empresa.id_empresa
+
+            # 6. VALIDAR PREÇO UNITÁRIO E QUANTIDADE
             preco_unitario = dados.get('preco_unitario')
             quantidade = dados.get('quantidade')
 
-            # Se for ação e não tiver preço unitário, tenta buscar no Yahoo Finance
             if empresa and preco_unitario is None:
-                preco_unitario = obter_preco_atual(empresa.ticker)
+                try:
+                    preco_yahoo = obter_preco_atual(empresa.ticker)
 
-            if preco_unitario is not None and float(preco_unitario) > 0 and quantidade is None:
-                quantidade = round(v_inv / float(preco_unitario), 4)
+                    if preco_yahoo is not None:
+                        preco_unitario = preco_yahoo
 
-            # Cálculo automático de projeção (taxa anual em % e prazo em meses)
-            taxa = dados.get('taxa')
-            prazo = dados.get('prazo')  # em meses
+                except Exception:
+                    app.logger.exception(
+                        "Erro ao buscar preço da empresa no Yahoo Finance."
+                    )
 
-            if dados.get('valor_final_estimado') is not None:
-                valor_final_est = float(dados['valor_final_estimado'])
-                rentabilidade_est = (
-                    float(dados['rentabilidade_estimada'])
-                    if dados.get('rentabilidade_estimada') is not None
-                    else round(((valor_final_est - v_inv) / v_inv) * 100, 2) if v_inv > 0 else 0.0
+            if preco_unitario is not None:
+                preco_unitario = converter_decimal(
+                    preco_unitario,
+                    "preco_unitario",
+                    casas=4,
+                    minimo="0.0001"
                 )
+
+            if quantidade is not None:
+                quantidade = converter_decimal(
+                    quantidade,
+                    "quantidade",
+                    casas=4,
+                    minimo="0.0001"
+                )
+
+            # Calcula a quantidade caso ela não tenha sido informada.
+            if quantidade is None and preco_unitario is not None:
+                quantidade = (
+                    v_inv / preco_unitario
+                ).quantize(
+                    Decimal("0.0001"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            # Não permite cadastrar ação sem quantidade calculável.
+            if empresa and quantidade is None:
+                return jsonify({
+                    "erro": "Não foi possível obter o preço da ação. Informe o preço unitário ou tente novamente."
+                }), 400
+
+            # 7. VALIDAR TAXA E PRAZO
+            taxa = dados.get('taxa')
+            prazo = dados.get('prazo')
+
+            if (taxa is None) != (prazo is None):
+                return jsonify({
+                    "erro": "Informe a taxa e o prazo juntos para calcular a projeção."
+                }), 400
+
+            if taxa is not None:
+                taxa = converter_decimal(
+                    taxa,
+                    "taxa",
+                    casas=4,
+                    minimo=0
+                )
+
+                if isinstance(prazo, bool):
+                    return jsonify({
+                        "erro": "O prazo deve ser um número inteiro positivo."
+                    }), 400
+
+                try:
+                    prazo = int(prazo)
+                except (ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O prazo deve ser um número inteiro positivo."
+                    }), 400
+
+                if prazo <= 0 or str(prazo) != str(dados.get('prazo')).strip():
+                    return jsonify({
+                        "erro": "O prazo deve ser um número inteiro positivo."
+                    }), 400
+
+            # 8. CALCULAR VALOR FINAL ESTIMADO
+            if dados.get('valor_final_estimado') is not None:
+
+                valor_final_est = converter_decimal(
+                    dados['valor_final_estimado'],
+                    "valor_final_estimado",
+                    casas=2,
+                    minimo=0
+                )
+
             elif taxa is not None and prazo is not None:
-                anos = float(prazo) / 12.0
-                calc = calcular_rendimento_renda_fixa(v_inv, float(taxa), anos)
-                valor_final_est = calc['valor_final']
-                rentabilidade_est = calc['percentual_rentabilidade']
+
+                anos = prazo / 12.0
+
+                calc = calcular_rendimento_renda_fixa(
+                    float(v_inv),
+                    float(taxa),
+                    anos
+                )
+
+                valor_final_est = converter_decimal(
+                    calc['valor_final'],
+                    "valor_final_estimado",
+                    casas=2,
+                    minimo=0
+                )
+
             else:
                 valor_final_est = v_inv
-                rentabilidade_est = 0.0
 
+            # A rentabilidade é calculada pelo servidor.
+            rentabilidade_est = (
+                (valor_final_est - v_inv) / v_inv
+            ) * Decimal("100")
+
+            rentabilidade_est = rentabilidade_est.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 9. CRIAR ITEM DA SIMULAÇÃO
             novo_item = Item_simulacao(
-                fk_id_simulacao=fk_id_simulacao,
+                fk_id_simulacao=simulacao.id_simulacao,
                 fk_id_empresa=fk_id_empresa,
-                tipo_ativo=tipo_ativo,
+                tipo_ativo=tipo_ativo.strip(),
                 valor_investido=v_inv,
                 quantidade=quantidade,
                 preco_unitario=preco_unitario,
@@ -2830,27 +4994,70 @@ def api_itens_simulacoes():
                 "fk_id_empresa": novo_item.fk_id_empresa,
                 "tipo_ativo": novo_item.tipo_ativo,
                 "valor_investido": float(novo_item.valor_investido),
-                "quantidade": float(novo_item.quantidade) if novo_item.quantidade is not None else None,
-                "preco_unitario": float(novo_item.preco_unitario) if novo_item.preco_unitario is not None else None,
-                "taxa": float(novo_item.taxa) if novo_item.taxa is not None else None,
+                "quantidade": (
+                    float(novo_item.quantidade)
+                    if novo_item.quantidade is not None else None
+                ),
+                "preco_unitario": (
+                    float(novo_item.preco_unitario)
+                    if novo_item.preco_unitario is not None else None
+                ),
+                "taxa": (
+                    float(novo_item.taxa)
+                    if novo_item.taxa is not None else None
+                ),
                 "prazo": novo_item.prazo,
                 "valor_final_estimado": float(novo_item.valor_final_estimado),
                 "rentabilidade_estimada": float(novo_item.rentabilidade_estimada)
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao adicionar item na simulação: {str(e)}"}), 500
+        # =====================================================
+        # GET: LISTAR ITENS DAS SIMULAÇÕES
+        # =====================================================
 
-    # GET: Listagem com filtro por simulação
-    fk_id_simulacao = request.args.get('fk_id_simulacao', type=int)
+        fk_id_simulacao = request.args.get(
+            'fk_id_simulacao',
+            type=int
+        )
 
-    try:
-        query = db_session.query(Item_simulacao)
-        if fk_id_simulacao:
-            query = query.filter_by(fk_id_simulacao=fk_id_simulacao)
+        query = (
+            db_session.query(Item_simulacao)
+            .join(
+                Simulacao,
+                Item_simulacao.fk_id_simulacao == Simulacao.id_simulacao
+            )
+        )
 
-        resultados = query.order_by(Item_simulacao.id_item_simulacao.desc()).all()
+        # Administrador pode consultar todos os itens.
+        if usuario_logado.perfil == "admin":
+
+            if fk_id_simulacao is not None:
+
+                if fk_id_simulacao <= 0:
+                    return jsonify({
+                        "erro": "ID de simulação inválido."
+                    }), 400
+
+                query = query.filter(
+                    Item_simulacao.fk_id_simulacao == fk_id_simulacao
+                )
+
+        else:
+            # Usuário comum só consulta os itens das próprias simulações.
+            query = query.filter(
+                Simulacao.fk_id_usuario == usuario_logado.id_usuario
+            )
+
+            if fk_id_simulacao is not None:
+                query = query.filter(
+                    Item_simulacao.fk_id_simulacao == fk_id_simulacao
+                )
+
+        resultados = (
+            query
+            .order_by(Item_simulacao.id_item_simulacao.desc())
+            .all()
+        )
 
         lista = [{
             "id_item_simulacao": item.id_item_simulacao,
@@ -2858,73 +5065,375 @@ def api_itens_simulacoes():
             "fk_id_empresa": item.fk_id_empresa,
             "tipo_ativo": item.tipo_ativo,
             "valor_investido": float(item.valor_investido),
-            "quantidade": float(item.quantidade) if item.quantidade is not None else None,
-            "preco_unitario": float(item.preco_unitario) if item.preco_unitario is not None else None,
-            "taxa": float(item.taxa) if item.taxa is not None else None,
+            "quantidade": (
+                float(item.quantidade)
+                if item.quantidade is not None else None
+            ),
+            "preco_unitario": (
+                float(item.preco_unitario)
+                if item.preco_unitario is not None else None
+            ),
+            "taxa": (
+                float(item.taxa)
+                if item.taxa is not None else None
+            ),
             "prazo": item.prazo,
             "valor_final_estimado": float(item.valor_final_estimado),
             "rentabilidade_estimada": float(item.rentabilidade_estimada)
         } for item in resultados]
 
-        return jsonify({"itens_simulacoes": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar itens da simulação: {str(e)}"}), 500
+        return jsonify({
+            "itens_simulacoes": lista,
+            "total": len(lista)
+        }), 200
 
+    except ValueError as e:
+        db_session.rollback()
+        return jsonify({"erro": str(e)}), 400
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao processar itens das simulações.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar os itens da simulação."
+        }), 500
 
 @app.route('/itens_simulacoes/<int:id_item>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_item_simulacao(id_item):
-    item = db_session.query(Item_simulacao).filter_by(id_item_simulacao=id_item).first()
-    if not item:
-        return jsonify({"erro": "Item de simulação não encontrado."}), 404
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
-            for campo in ['fk_id_empresa', 'tipo_ativo', 'valor_investido', 'quantidade', 'preco_unitario', 'taxa', 'prazo', 'valor_final_estimado', 'rentabilidade_estimada']:
-                if campo in dados:
-                    setattr(item, campo, dados[campo])
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. BUSCAR ITEM
+        item = db_session.query(Item_simulacao).filter_by(
+            id_item_simulacao=id_item
+        ).first()
+
+        if not item:
+            return jsonify({
+                "erro": "Item de simulação não encontrado."
+            }), 404
+
+        # 3. BUSCAR SIMULAÇÃO VINCULADA
+        simulacao = db_session.query(Simulacao).filter_by(
+            id_simulacao=item.fk_id_simulacao
+        ).first()
+
+        if not simulacao:
+            return jsonify({
+                "erro": "Simulação vinculada não encontrada."
+            }), 404
+
+        # 4. VERIFICAR PERMISSÃO
+        if (
+            usuario_logado.perfil != "admin"
+            and simulacao.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Acesso negado. Você só pode gerenciar itens das suas próprias simulações."
+            }), 403
+
+        # 5. FUNÇÃO DE VALIDAÇÃO NUMÉRICA
+        def converter_decimal(valor, campo, casas=2, minimo=0):
+            try:
+                numero = Decimal(str(valor))
+            except (InvalidOperation, ValueError, TypeError):
+                raise ValueError(
+                    f"O campo '{campo}' deve conter um valor numérico válido."
+                )
+
+            if not numero.is_finite():
+                raise ValueError(
+                    f"O campo '{campo}' possui um valor inválido."
+                )
+
+            if numero < Decimal(str(minimo)):
+                raise ValueError(
+                    f"O campo '{campo}' não pode ser menor que {minimo}."
+                )
+
+            formato = Decimal("1").scaleb(-casas)
+
+            return numero.quantize(
+                formato,
+                rounding=ROUND_HALF_UP
+            )
+
+        # =====================================================
+        # PUT: ATUALIZAR ITEM
+        # =====================================================
+        if request.method == 'PUT':
+
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Envie um JSON válido com os dados para atualização."
+                }), 400
+
+            # 6. ATUALIZAR TIPO DO ATIVO
+            if 'tipo_ativo' in dados:
+                tipo_ativo = dados['tipo_ativo']
+
+                if not isinstance(tipo_ativo, str) or not tipo_ativo.strip():
+                    return jsonify({
+                        "erro": "O tipo do ativo deve ser um texto válido."
+                    }), 400
+
+                item.tipo_ativo = tipo_ativo.strip()
+
+            # 7. ATUALIZAR EMPRESA
+            if 'fk_id_empresa' in dados:
+                fk_id_empresa = dados['fk_id_empresa']
+
+                if fk_id_empresa is None:
+                    item.fk_id_empresa = None
+
+                else:
+                    empresa = db_session.query(Empresa).filter_by(
+                        id_empresa=fk_id_empresa
+                    ).first()
+
+                    if not empresa:
+                        return jsonify({
+                            "erro": "Empresa não encontrada."
+                        }), 404
+
+                    item.fk_id_empresa = empresa.id_empresa
+
+            # 8. ATUALIZAR VALOR INVESTIDO
+            if 'valor_investido' in dados:
+                item.valor_investido = converter_decimal(
+                    dados['valor_investido'],
+                    "valor_investido",
+                    casas=2,
+                    minimo="0.01"
+                )
+
+            # 9. ATUALIZAR QUANTIDADE
+            if 'quantidade' in dados:
+                if dados['quantidade'] is None:
+                    item.quantidade = None
+                else:
+                    item.quantidade = converter_decimal(
+                        dados['quantidade'],
+                        "quantidade",
+                        casas=4,
+                        minimo="0.0001"
+                    )
+
+            # 10. ATUALIZAR PREÇO UNITÁRIO
+            if 'preco_unitario' in dados:
+                if dados['preco_unitario'] is None:
+                    item.preco_unitario = None
+                else:
+                    item.preco_unitario = converter_decimal(
+                        dados['preco_unitario'],
+                        "preco_unitario",
+                        casas=4,
+                        minimo="0.0001"
+                    )
+
+            # 11. ATUALIZAR TAXA
+            if 'taxa' in dados:
+                if dados['taxa'] is None:
+                    item.taxa = None
+                else:
+                    item.taxa = converter_decimal(
+                        dados['taxa'],
+                        "taxa",
+                        casas=4,
+                        minimo=0
+                    )
+
+            # 12. ATUALIZAR PRAZO
+            if 'prazo' in dados:
+                prazo = dados['prazo']
+
+                if prazo is None:
+                    item.prazo = None
+                else:
+                    if isinstance(prazo, bool):
+                        return jsonify({
+                            "erro": "O prazo deve ser um número inteiro positivo."
+                        }), 400
+
+                    try:
+                        prazo_convertido = int(prazo)
+                    except (ValueError, TypeError):
+                        return jsonify({
+                            "erro": "O prazo deve ser um número inteiro positivo."
+                        }), 400
+
+                    if prazo_convertido <= 0 or str(prazo_convertido) != str(prazo).strip():
+                        return jsonify({
+                            "erro": "O prazo deve ser um número inteiro positivo."
+                        }), 400
+
+                    item.prazo = prazo_convertido
+
+            # 13. VALIDAR VALOR INVESTIDO FINAL
+            valor_investido = converter_decimal(
+                item.valor_investido,
+                "valor_investido",
+                casas=2,
+                minimo="0.01"
+            )
+
+            # 14. RECALCULAR PROJEÇÃO
+            if item.taxa is not None and item.prazo is not None:
+
+                anos = float(item.prazo) / 12.0
+
+                calc = calcular_rendimento_renda_fixa(
+                    float(valor_investido),
+                    float(item.taxa),
+                    anos
+                )
+
+                item.valor_final_estimado = converter_decimal(
+                    calc['valor_final'],
+                    "valor_final_estimado",
+                    casas=2,
+                    minimo=0
+                )
+
+            elif 'valor_investido' in dados:
+                # Se não houver taxa e prazo, o valor final acompanha
+                # o valor investido, pois não existe projeção calculável.
+                item.valor_final_estimado = valor_investido
+
+            # 15. RECALCULAR RENTABILIDADE
+            valor_final = converter_decimal(
+                item.valor_final_estimado,
+                "valor_final_estimado",
+                casas=2,
+                minimo=0
+            )
+
+            item.rentabilidade_estimada = (
+                (valor_final - valor_investido) / valor_investido
+            ) * Decimal("100")
+
+            item.rentabilidade_estimada = item.rentabilidade_estimada.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
 
             db_session.commit()
-            return jsonify({"mensagem": "Item de simulação atualizado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar item: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
+            return jsonify({
+                "mensagem": "Item de simulação atualizado com sucesso!",
+                "id_item_simulacao": item.id_item_simulacao,
+                "fk_id_simulacao": item.fk_id_simulacao,
+                "fk_id_empresa": item.fk_id_empresa,
+                "tipo_ativo": item.tipo_ativo,
+                "valor_investido": float(item.valor_investido),
+                "quantidade": (
+                    float(item.quantidade)
+                    if item.quantidade is not None else None
+                ),
+                "preco_unitario": (
+                    float(item.preco_unitario)
+                    if item.preco_unitario is not None else None
+                ),
+                "taxa": (
+                    float(item.taxa)
+                    if item.taxa is not None else None
+                ),
+                "prazo": item.prazo,
+                "valor_final_estimado": float(item.valor_final_estimado),
+                "rentabilidade_estimada": float(item.rentabilidade_estimada)
+            }), 200
+
+        # =====================================================
+        # DELETE: EXCLUIR ITEM
+        # =====================================================
+        elif request.method == 'DELETE':
+
             db_session.delete(item)
             db_session.commit()
-            return jsonify({"mensagem": "Item de simulação deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar item: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Item de simulação deletado com sucesso!"
+            }), 200
+
+    except ValueError as e:
+        db_session.rollback()
+        return jsonify({"erro": str(e)}), 400
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar item de simulação.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao gerenciar o item da simulação."
+        }), 500
 
 @app.route('/categorias_financeiras', methods=['GET', 'POST'])
 @jwt_required()
 def api_categorias_financeiras():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
-            nome = (dados.get('nome') or '').strip()
-            tipo = (dados.get('tipo') or '').strip().upper()  # Ex: RECEITA ou DESPESA
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # POST: CRIAR CATEGORIA FINANCEIRA
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
+            nome = dados.get('nome')
+            tipo = dados.get('tipo')
             descricao = dados.get('descricao')
 
-            if not all([fk_id_usuario, nome, tipo]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_usuario', 'nome' e 'tipo'."}), 400
+            if not isinstance(nome, str) or not nome.strip():
+                return jsonify({
+                    "erro": "O campo 'nome' é obrigatório e deve ser um texto."
+                }), 400
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
+            if not isinstance(tipo, str) or not tipo.strip():
+                return jsonify({
+                    "erro": "O campo 'tipo' é obrigatório."
+                }), 400
 
+            tipo = tipo.strip().upper()
+
+            if tipo not in ['RECEITA', 'DESPESA']:
+                return jsonify({
+                    "erro": "O tipo deve ser RECEITA ou DESPESA."
+                }), 400
+
+            if descricao is not None and not isinstance(descricao, str):
+                return jsonify({
+                    "erro": "O campo 'descricao' deve ser um texto."
+                }), 400
+
+            # A categoria pertence sempre ao usuário autenticado.
             nova_categoria = Categoria_financeira(
-                fk_id_usuario=fk_id_usuario,
-                nome=nome,
+                fk_id_usuario=usuario_logado.id_usuario,
+                nome=nome.strip(),
                 tipo=tipo,
-                descricao=descricao
+                descricao=descricao.strip() if descricao else None
             )
 
             db_session.add(nova_categoria)
@@ -2933,27 +5442,50 @@ def api_categorias_financeiras():
             return jsonify({
                 "mensagem": "Categoria financeira criada com sucesso!",
                 "id_categoria": nova_categoria.id_categoria,
+                "fk_id_usuario": nova_categoria.fk_id_usuario,
                 "nome": nova_categoria.nome,
                 "tipo": nova_categoria.tipo,
                 "descricao": nova_categoria.descricao
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao criar categoria: {str(e)}"}), 500
+        # GET: LISTAR CATEGORIAS FINANCEIRAS
+        fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+        tipo = request.args.get('tipo', '').strip().upper()
 
-    # GET: Listagem (com filtro por usuário ou tipo)
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
-    tipo = request.args.get('tipo', '').strip().upper()
+        if tipo and tipo not in ['RECEITA', 'DESPESA']:
+            return jsonify({
+                "erro": "O filtro tipo deve ser RECEITA ou DESPESA."
+            }), 400
 
-    try:
         query = db_session.query(Categoria_financeira)
-        if fk_id_usuario:
-            query = query.filter_by(fk_id_usuario=fk_id_usuario)
-        if tipo:
-            query = query.filter_by(tipo=tipo)
 
-        resultados = query.order_by(Categoria_financeira.nome.asc()).all()
+        # Administrador pode consultar categorias de qualquer usuário.
+        if usuario_logado.perfil == "admin":
+
+            if fk_id_usuario is not None:
+                if fk_id_usuario <= 0:
+                    return jsonify({
+                        "erro": "ID de usuário inválido."
+                    }), 400
+
+                query = query.filter(
+                    Categoria_financeira.fk_id_usuario == fk_id_usuario
+                )
+
+        else:
+            # Usuário comum consulta somente suas categorias.
+            query = query.filter(
+                Categoria_financeira.fk_id_usuario == usuario_logado.id_usuario
+            )
+
+        if tipo:
+            query = query.filter(
+                Categoria_financeira.tipo == tipo
+            )
+
+        resultados = query.order_by(
+            Categoria_financeira.nome.asc()
+        ).all()
 
         lista = [{
             "id_categoria": c.id_categoria,
@@ -2963,89 +5495,259 @@ def api_categorias_financeiras():
             "descricao": c.descricao
         } for c in resultados]
 
-        return jsonify({"categorias": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar categorias: {str(e)}"}), 500
+        return jsonify({
+            "categorias": lista,
+            "total": len(lista)
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao processar categorias financeiras.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar as categorias financeiras."
+        }), 500
 
 @app.route('/categorias_financeiras/<int:id_categoria>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_categoria_financeira(id_categoria):
-    categoria = db_session.query(Categoria_financeira).filter_by(id_categoria=id_categoria).first()
-    if not categoria:
-        return jsonify({"erro": "Categoria financeira não encontrada."}), 404
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
-            if 'nome' in dados and dados['nome']:
-                categoria.nome = dados['nome'].strip()
-            if 'tipo' in dados and dados['tipo']:
-                categoria.tipo = dados['tipo'].strip().upper()
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. BUSCAR CATEGORIA
+        categoria = db_session.query(Categoria_financeira).filter_by(
+            id_categoria=id_categoria
+        ).first()
+
+        if not categoria:
+            return jsonify({
+                "erro": "Categoria financeira não encontrada."
+            }), 404
+
+        # 3. VERIFICAR PROPRIEDADE
+        if (
+            usuario_logado.perfil != "admin"
+            and categoria.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Acesso negado. Você só pode gerenciar suas próprias categorias."
+            }), 403
+
+        # PUT: ATUALIZAR CATEGORIA
+        if request.method == 'PUT':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Envie um JSON válido com os dados para atualização."
+                }), 400
+
+            # Atualizar nome
+            if 'nome' in dados:
+                nome = dados['nome']
+
+                if not isinstance(nome, str) or not nome.strip():
+                    return jsonify({
+                        "erro": "O nome da categoria não pode ser vazio."
+                    }), 400
+
+                categoria.nome = nome.strip()
+
+            # Atualizar tipo
+            if 'tipo' in dados:
+                tipo = dados['tipo']
+
+                if not isinstance(tipo, str):
+                    return jsonify({
+                        "erro": "O tipo deve ser um texto válido."
+                    }), 400
+
+                tipo = tipo.strip().upper()
+
+                if tipo not in ['RECEITA', 'DESPESA']:
+                    return jsonify({
+                        "erro": "O tipo deve ser RECEITA ou DESPESA."
+                    }), 400
+
+                categoria.tipo = tipo
+
+            # Atualizar descrição
             if 'descricao' in dados:
-                categoria.descricao = dados['descricao']
+                descricao = dados['descricao']
+
+                if descricao is not None and not isinstance(descricao, str):
+                    return jsonify({
+                        "erro": "A descrição deve ser um texto."
+                    }), 400
+
+                categoria.descricao = descricao.strip() if descricao else None
 
             db_session.commit()
-            return jsonify({"mensagem": "Categoria atualizada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar categoria: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
-            # Verifica se existem movimentações vinculadas antes de excluir
-            mov_vinculada = db_session.query(Movimentacao_financeira).filter_by(fk_id_categoria=id_categoria).first()
+            return jsonify({
+                "mensagem": "Categoria atualizada com sucesso!",
+                "id_categoria": categoria.id_categoria,
+                "fk_id_usuario": categoria.fk_id_usuario,
+                "nome": categoria.nome,
+                "tipo": categoria.tipo,
+                "descricao": categoria.descricao
+            }), 200
+
+        # DELETE: EXCLUIR CATEGORIA
+        elif request.method == 'DELETE':
+
+            # Verificar movimentações vinculadas
+            mov_vinculada = db_session.query(
+                Movimentacao_financeira
+            ).filter_by(
+                fk_id_categoria=id_categoria
+            ).first()
+
             if mov_vinculada:
-                return jsonify({"erro": "Não é possível deletar: existem movimentações vinculadas a esta categoria."}), 409
+                return jsonify({
+                    "erro": "Não é possível deletar: existem movimentações vinculadas a esta categoria."
+                }), 409
 
             db_session.delete(categoria)
             db_session.commit()
-            return jsonify({"mensagem": "Categoria deletada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar categoria: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Categoria deletada com sucesso!"
+            }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar categoria financeira.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao gerenciar a categoria financeira."
+        }), 500
 
 @app.route('/movimentacoes_financeiras', methods=['GET', 'POST'])
 @jwt_required()
 def api_movimentacoes_financeiras():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # POST: REGISTRAR MOVIMENTAÇÃO FINANCEIRA
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
             fk_id_categoria = dados.get('fk_id_categoria')
             valor = dados.get('valor')
             descricao = dados.get('descricao')
 
-            if not all([fk_id_usuario, fk_id_categoria, valor is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_usuario', 'fk_id_categoria' e 'valor'."}), 400
+            if fk_id_categoria is None or valor is None:
+                return jsonify({
+                    "erro": "Os campos 'fk_id_categoria' e 'valor' são obrigatórios."
+                }), 400
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
-
-            categoria = db_session.query(Categoria_financeira).filter_by(id_categoria=fk_id_categoria).first()
-            if not categoria:
-                return jsonify({"erro": f"Categoria ID '{fk_id_categoria}' não encontrada."}), 404
-
-            # Usa o tipo enviado ou herda automaticamente da categoria
-            tipo = (dados.get('tipo') or categoria.tipo).strip().upper()
-
+            # 2. VALIDAR VALOR
             try:
-                data_mov = (
-                    datetime.fromisoformat(dados['data_movimentacao'])
-                    if dados.get('data_movimentacao')
-                    else datetime.now()
-                )
-            except ValueError:
-                return jsonify({"erro": "Formato de 'data_movimentacao' inválido. Use 'YYYY-MM-DD'."}), 400
+                valor_decimal = Decimal(str(valor))
+            except (InvalidOperation, ValueError, TypeError):
+                return jsonify({
+                    "erro": "O valor deve ser numérico."
+                }), 400
 
+            if not valor_decimal.is_finite() or valor_decimal <= 0:
+                return jsonify({
+                    "erro": "O valor deve ser maior que zero e válido."
+                }), 400
+
+            valor_decimal = valor_decimal.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 3. VALIDAR DESCRIÇÃO
+            if descricao is not None and not isinstance(descricao, str):
+                return jsonify({
+                    "erro": "A descrição deve ser um texto."
+                }), 400
+
+            # 4. BUSCAR CATEGORIA
+            categoria = db_session.query(Categoria_financeira).filter_by(
+                id_categoria=fk_id_categoria
+            ).first()
+
+            if not categoria:
+                return jsonify({
+                    "erro": "Categoria financeira não encontrada."
+                }), 404
+
+            # 5. VERIFICAR PROPRIEDADE DA CATEGORIA
+            if (
+                usuario_logado.perfil != "admin"
+                and categoria.fk_id_usuario != usuario_logado.id_usuario
+            ):
+                return jsonify({
+                    "erro": "Acesso negado. Essa categoria não pertence à sua conta."
+                }), 403
+
+            # 6. DEFINIR TIPO PELA CATEGORIA
+            tipo = categoria.tipo.upper()
+
+            # Não permite que o cliente altere o tipo da categoria.
+            tipo_enviado = dados.get('tipo')
+
+            if tipo_enviado is not None:
+                if not isinstance(tipo_enviado, str):
+                    return jsonify({
+                        "erro": "O tipo deve ser um texto válido."
+                    }), 400
+
+                if tipo_enviado.strip().upper() != tipo:
+                    return jsonify({
+                        "erro": "O tipo da movimentação deve corresponder ao tipo da categoria."
+                    }), 400
+
+            # 7. VALIDAR DATA DA MOVIMENTAÇÃO
+            data_mov = dados.get('data_movimentacao')
+
+            if data_mov:
+                if not isinstance(data_mov, str):
+                    return jsonify({
+                        "erro": "A data deve ser informada como texto."
+                    }), 400
+
+                try:
+                    data_mov = datetime.fromisoformat(data_mov)
+                except ValueError:
+                    return jsonify({
+                        "erro": "Data inválida. Utilize YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+                    }), 400
+            else:
+                data_mov = datetime.now()
+
+            # 8. CRIAR MOVIMENTAÇÃO
             nova_mov = Movimentacao_financeira(
-                fk_id_usuario=fk_id_usuario,
-                fk_id_categoria=fk_id_categoria,
+                fk_id_usuario=usuario_logado.id_usuario,
+                fk_id_categoria=categoria.id_categoria,
                 tipo=tipo,
-                descricao=descricao,
-                valor=valor,
+                descricao=descricao.strip() if descricao else None,
+                valor=valor_decimal,
                 data_movimentacao=data_mov
             )
 
@@ -3055,6 +5757,8 @@ def api_movimentacoes_financeiras():
             return jsonify({
                 "mensagem": "Movimentação financeira registrada com sucesso!",
                 "id_movimentacao": nova_mov.id_movimentacao,
+                "fk_id_usuario": nova_mov.fk_id_usuario,
+                "fk_id_categoria": nova_mov.fk_id_categoria,
                 "categoria": categoria.nome,
                 "tipo": nova_mov.tipo,
                 "descricao": nova_mov.descricao,
@@ -3062,31 +5766,80 @@ def api_movimentacoes_financeiras():
                 "data_movimentacao": nova_mov.data_movimentacao.isoformat()
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao registrar movimentação: {str(e)}"}), 500
+        # GET: LISTAR MOVIMENTAÇÕES FINANCEIRAS
+        page = request.args.get('page', 1, type=int)
+        per_page = 10
 
-    # GET: Listagem paginada com filtro por usuário, categoria ou tipo
-    page = request.args.get('page', 1, type=int)
-    per_page = 10
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
-    fk_id_categoria = request.args.get('fk_id_categoria', type=int)
-    tipo = request.args.get('tipo', '').strip().upper()
+        fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+        fk_id_categoria = request.args.get('fk_id_categoria', type=int)
+        tipo = request.args.get('tipo', '').strip().upper()
 
-    try:
-        query = db_session.query(Movimentacao_financeira, Categoria_financeira).join(
-            Categoria_financeira, Movimentacao_financeira.fk_id_categoria == Categoria_financeira.id_categoria
+        if page < 1:
+            return jsonify({
+                "erro": "A página deve ser maior que zero."
+            }), 400
+
+        if tipo and tipo not in ['RECEITA', 'DESPESA']:
+            return jsonify({
+                "erro": "O tipo deve ser RECEITA ou DESPESA."
+            }), 400
+
+        query = db_session.query(
+            Movimentacao_financeira,
+            Categoria_financeira
+        ).join(
+            Categoria_financeira,
+            Movimentacao_financeira.fk_id_categoria == Categoria_financeira.id_categoria
         )
 
-        if fk_id_usuario:
-            query = query.filter(Movimentacao_financeira.fk_id_usuario == fk_id_usuario)
-        if fk_id_categoria:
-            query = query.filter(Movimentacao_financeira.fk_id_categoria == fk_id_categoria)
-        if tipo:
-            query = query.filter(Movimentacao_financeira.tipo == tipo)
+        # Administrador pode consultar movimentações de qualquer usuário.
+        if usuario_logado.perfil == "admin":
 
+            if fk_id_usuario is not None:
+                if fk_id_usuario <= 0:
+                    return jsonify({
+                        "erro": "ID de usuário inválido."
+                    }), 400
+
+                query = query.filter(
+                    Movimentacao_financeira.fk_id_usuario == fk_id_usuario
+                )
+
+        else:
+            # Usuário comum consulta somente suas movimentações.
+            query = query.filter(
+                Movimentacao_financeira.fk_id_usuario == usuario_logado.id_usuario
+            )
+
+        # 9. APLICAR FILTROS
+        if fk_id_categoria is not None:
+            if fk_id_categoria <= 0:
+                return jsonify({
+                    "erro": "ID de categoria inválido."
+                }), 400
+
+            query = query.filter(
+                Movimentacao_financeira.fk_id_categoria == fk_id_categoria
+            )
+
+        if tipo:
+            query = query.filter(
+                Movimentacao_financeira.tipo == tipo
+            )
+
+        # 10. PAGINAÇÃO
         total = query.count()
-        resultados = query.order_by(Movimentacao_financeira.data_movimentacao.desc()).offset((page - 1) * per_page).limit(per_page).all()
+
+        resultados = (
+            query
+            .order_by(
+                Movimentacao_financeira.data_movimentacao.desc(),
+                Movimentacao_financeira.id_movimentacao.desc()
+            )
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
 
         lista = [{
             "id_movimentacao": mov.id_movimentacao,
@@ -3097,7 +5850,10 @@ def api_movimentacoes_financeiras():
             "descricao": mov.descricao,
             "valor": float(mov.valor),
             "data_movimentacao": mov.data_movimentacao.isoformat(),
-            "data_registro": mov.data_registro.isoformat() if mov.data_registro else None
+            "data_registro": (
+                mov.data_registro.isoformat()
+                if mov.data_registro else None
+            )
         } for mov, cat in resultados]
 
         return jsonify({
@@ -3106,91 +5862,311 @@ def api_movimentacoes_financeiras():
             "total_pages": (total + per_page - 1) // per_page,
             "total_registros": total
         }), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar movimentações: {str(e)}"}), 500
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao processar movimentações financeiras.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar as movimentações financeiras."
+        }), 500
 
 @app.route('/movimentacoes_financeiras/<int:id_mov>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_movimentacao_financeira(id_mov):
-    mov = db_session.query(Movimentacao_financeira).filter_by(id_movimentacao=id_mov).first()
-    if not mov:
-        return jsonify({"erro": "Movimentação financeira não encontrada."}), 404
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-            if 'fk_id_categoria' in dados and dados['fk_id_categoria']:
-                cat = db_session.query(Categoria_financeira).filter_by(id_categoria=dados['fk_id_categoria']).first()
-                if not cat:
-                    return jsonify({"erro": "Categoria informada não encontrada."}), 404
-                mov.fk_id_categoria = cat.id_categoria
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
 
-            if 'tipo' in dados and dados['tipo']:
-                mov.tipo = dados['tipo'].strip().upper()
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. BUSCAR MOVIMENTAÇÃO
+        mov = db_session.query(Movimentacao_financeira).filter_by(
+            id_movimentacao=id_mov
+        ).first()
+
+        if not mov:
+            return jsonify({
+                "erro": "Movimentação financeira não encontrada."
+            }), 404
+
+        # 3. VERIFICAR PROPRIEDADE
+        if (
+            usuario_logado.perfil != "admin"
+            and mov.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Acesso negado. Você só pode gerenciar suas próprias movimentações."
+            }), 403
+
+        # PUT: ATUALIZAR MOVIMENTAÇÃO
+        if request.method == 'PUT':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Envie um JSON válido com os dados para atualização."
+                }), 400
+
+            # 4. IDENTIFICAR CATEGORIA ATUAL OU NOVA
+            categoria = db_session.query(Categoria_financeira).filter_by(
+                id_categoria=mov.fk_id_categoria
+            ).first()
+
+            if not categoria:
+                return jsonify({
+                    "erro": "A categoria atual da movimentação não foi encontrada."
+                }), 404
+
+            # 5. ATUALIZAR CATEGORIA
+            if 'fk_id_categoria' in dados:
+                fk_id_categoria = dados['fk_id_categoria']
+
+                if isinstance(fk_id_categoria, bool) or fk_id_categoria is None:
+                    return jsonify({
+                        "erro": "Informe um ID de categoria válido."
+                    }), 400
+
+                nova_categoria = db_session.query(
+                    Categoria_financeira
+                ).filter_by(
+                    id_categoria=fk_id_categoria
+                ).first()
+
+                if not nova_categoria:
+                    return jsonify({
+                        "erro": "Categoria informada não encontrada."
+                    }), 404
+
+                if (
+                    usuario_logado.perfil != "admin"
+                    and nova_categoria.fk_id_usuario != usuario_logado.id_usuario
+                ):
+                    return jsonify({
+                        "erro": "Acesso negado. Essa categoria não pertence à sua conta."
+                    }), 403
+
+                categoria = nova_categoria
+                mov.fk_id_categoria = categoria.id_categoria
+
+            # 6. VALIDAR TIPO
+            if 'tipo' in dados:
+                tipo = dados['tipo']
+
+                if not isinstance(tipo, str):
+                    return jsonify({
+                        "erro": "O tipo deve ser um texto válido."
+                    }), 400
+
+                if tipo.strip().upper() != categoria.tipo.upper():
+                    return jsonify({
+                        "erro": "O tipo da movimentação deve corresponder ao tipo da categoria."
+                    }), 400
+
+            # O tipo sempre acompanha a categoria.
+            mov.tipo = categoria.tipo.upper()
+
+            # 7. ATUALIZAR DESCRIÇÃO
             if 'descricao' in dados:
-                mov.descricao = dados['descricao']
-            if 'valor' in dados and dados['valor'] is not None:
-                mov.valor = dados['valor']
-            if 'data_movimentacao' in dados and dados['data_movimentacao']:
-                mov.data_movimentacao = datetime.fromisoformat(dados['data_movimentacao'])
+                descricao = dados['descricao']
+
+                if descricao is not None and not isinstance(descricao, str):
+                    return jsonify({
+                        "erro": "A descrição deve ser um texto."
+                    }), 400
+
+                mov.descricao = descricao.strip() if descricao else None
+
+            # 8. ATUALIZAR VALOR
+            if 'valor' in dados:
+                try:
+                    valor = Decimal(str(dados['valor']))
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O valor deve ser numérico."
+                    }), 400
+
+                if not valor.is_finite() or valor <= 0:
+                    return jsonify({
+                        "erro": "O valor deve ser maior que zero e válido."
+                    }), 400
+
+                mov.valor = valor.quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            # 9. ATUALIZAR DATA
+            if 'data_movimentacao' in dados:
+                data_mov = dados['data_movimentacao']
+
+                if not isinstance(data_mov, str) or not data_mov.strip():
+                    return jsonify({
+                        "erro": "Informe uma data válida."
+                    }), 400
+
+                try:
+                    mov.data_movimentacao = datetime.fromisoformat(
+                        data_mov
+                    )
+                except ValueError:
+                    return jsonify({
+                        "erro": "Data inválida. Utilize YYYY-MM-DD ou YYYY-MM-DDTHH:MM:SS."
+                    }), 400
 
             db_session.commit()
-            return jsonify({"mensagem": "Movimentação atualizada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar movimentação: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
+            return jsonify({
+                "mensagem": "Movimentação atualizada com sucesso!",
+                "id_movimentacao": mov.id_movimentacao,
+                "fk_id_usuario": mov.fk_id_usuario,
+                "fk_id_categoria": mov.fk_id_categoria,
+                "categoria": categoria.nome,
+                "tipo": mov.tipo,
+                "descricao": mov.descricao,
+                "valor": float(mov.valor),
+                "data_movimentacao": mov.data_movimentacao.isoformat()
+            }), 200
+
+        # DELETE: EXCLUIR MOVIMENTAÇÃO
+        elif request.method == 'DELETE':
+
             db_session.delete(mov)
             db_session.commit()
-            return jsonify({"mensagem": "Movimentação deletada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar movimentação: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Movimentação financeira deletada com sucesso!"
+            }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar movimentação financeira.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao gerenciar a movimentação financeira."
+        }), 500
 
 @app.route('/orcamentos', methods=['GET', 'POST'])
 @jwt_required()
 def api_orcamentos():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # POST: CRIAR ORÇAMENTO
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
             fk_id_categoria = dados.get('fk_id_categoria')
             valor_limite = dados.get('valor_limite')
 
-            if not all([fk_id_usuario, fk_id_categoria, valor_limite is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_usuario', 'fk_id_categoria' e 'valor_limite'."}), 400
+            if fk_id_categoria is None or valor_limite is None:
+                return jsonify({
+                    "erro": "Campos obrigatórios: 'fk_id_categoria' e 'valor_limite'."
+                }), 400
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
+            # 2. VALIDAR CATEGORIA
+            if isinstance(fk_id_categoria, bool):
+                return jsonify({"erro": "ID de categoria inválido."}), 400
 
-            categoria = db_session.query(Categoria_financeira).filter_by(id_categoria=fk_id_categoria).first()
+            categoria = db_session.query(Categoria_financeira).filter_by(
+                id_categoria=fk_id_categoria
+            ).first()
+
             if not categoria:
-                return jsonify({"erro": f"Categoria ID '{fk_id_categoria}' não encontrada."}), 404
+                return jsonify({"erro": "Categoria não encontrada."}), 404
 
+            if (
+                usuario_logado.perfil != "admin"
+                and categoria.fk_id_usuario != usuario_logado.id_usuario
+            ):
+                return jsonify({
+                    "erro": "Você não pode utilizar uma categoria de outro usuário."
+                }), 403
+
+            if categoria.tipo.upper() != "DESPESA":
+                return jsonify({
+                    "erro": "Orçamentos devem utilizar categorias do tipo DESPESA."
+                }), 400
+
+            # 3. VALIDAR VALOR LIMITE
+            try:
+                valor_limite = Decimal(str(valor_limite))
+            except (InvalidOperation, ValueError, TypeError):
+                return jsonify({"erro": "Valor limite inválido."}), 400
+
+            if not valor_limite.is_finite() or valor_limite <= 0:
+                return jsonify({
+                    "erro": "O valor limite deve ser maior que zero."
+                }), 400
+
+            valor_limite = valor_limite.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 4. VALIDAR MÊS E ANO
             hoje = datetime.now()
-            mes_ref = dados.get('mes_referencia') or hoje.month
-            ano_ref = dados.get('ano_referencia') or hoje.year
 
-            # Evita orçamento duplicado para a mesma categoria/mês/ano
+            mes_ref = dados.get('mes_referencia', hoje.month)
+            ano_ref = dados.get('ano_referencia', hoje.year)
+
+            if (
+                isinstance(mes_ref, bool)
+                or not isinstance(mes_ref, int)
+                or mes_ref < 1
+                or mes_ref > 12
+            ):
+                return jsonify({
+                    "erro": "Mês de referência deve ser um número entre 1 e 12."
+                }), 400
+
+            if (
+                isinstance(ano_ref, bool)
+                or not isinstance(ano_ref, int)
+                or ano_ref < 2000
+                or ano_ref > 2100
+            ):
+                return jsonify({
+                    "erro": "Ano de referência inválido."
+                }), 400
+
+            # 5. VERIFICAR ORÇAMENTO DUPLICADO
             existente = db_session.query(Orcamento).filter_by(
-                fk_id_usuario=fk_id_usuario,
-                fk_id_categoria=fk_id_categoria,
+                fk_id_usuario=usuario_logado.id_usuario,
+                fk_id_categoria=categoria.id_categoria,
                 mes_referencia=mes_ref,
                 ano_referencia=ano_ref
             ).first()
 
             if existente:
-                return jsonify({"erro": f"Já existe um orçamento para esta categoria em {mes_ref:02d}/{ano_ref}."}), 409
+                return jsonify({
+                    "erro": f"Já existe um orçamento para esta categoria em {mes_ref:02d}/{ano_ref}."
+                }), 409
 
+            # 6. CRIAR ORÇAMENTO
             novo_orcamento = Orcamento(
-                fk_id_usuario=fk_id_usuario,
-                fk_id_categoria=fk_id_categoria,
+                fk_id_usuario=usuario_logado.id_usuario,
+                fk_id_categoria=categoria.id_categoria,
                 valor_limite=valor_limite,
                 mes_referencia=mes_ref,
                 ano_referencia=ano_ref
@@ -3202,34 +6178,59 @@ def api_orcamentos():
             return jsonify({
                 "mensagem": "Orçamento definido com sucesso!",
                 "id_orcamento": novo_orcamento.id_orcamento,
+                "fk_id_usuario": novo_orcamento.fk_id_usuario,
+                "fk_id_categoria": novo_orcamento.fk_id_categoria,
                 "categoria": categoria.nome,
                 "valor_limite": float(novo_orcamento.valor_limite),
                 "mes_referencia": novo_orcamento.mes_referencia,
                 "ano_referencia": novo_orcamento.ano_referencia
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao criar orçamento: {str(e)}"}), 500
+        # GET: LISTAR ORÇAMENTOS
+        fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+        mes = request.args.get('mes', type=int)
+        ano = request.args.get('ano', type=int)
 
-    # GET: Listagem com filtros opcionais
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
-    mes = request.args.get('mes', type=int)
-    ano = request.args.get('ano', type=int)
-
-    try:
-        query = db_session.query(Orcamento, Categoria_financeira).join(
-            Categoria_financeira, Orcamento.fk_id_categoria == Categoria_financeira.id_categoria
+        query = db_session.query(
+            Orcamento,
+            Categoria_financeira
+        ).join(
+            Categoria_financeira,
+            Orcamento.fk_id_categoria == Categoria_financeira.id_categoria
         )
 
-        if fk_id_usuario:
-            query = query.filter(Orcamento.fk_id_usuario == fk_id_usuario)
-        if mes:
-            query = query.filter(Orcamento.mes_referencia == mes)
-        if ano:
-            query = query.filter(Orcamento.ano_referencia == ano)
+        # 7. RESTRINGIR ACESSO AOS ORÇAMENTOS
+        if usuario_logado.perfil == "admin":
+            if fk_id_usuario is not None:
+                query = query.filter(
+                    Orcamento.fk_id_usuario == fk_id_usuario
+                )
+        else:
+            query = query.filter(
+                Orcamento.fk_id_usuario == usuario_logado.id_usuario
+            )
 
-        resultados = query.order_by(Orcamento.ano_referencia.desc(), Orcamento.mes_referencia.desc()).all()
+        # 8. APLICAR FILTROS
+        if mes is not None:
+            if mes < 1 or mes > 12:
+                return jsonify({"erro": "Mês inválido."}), 400
+
+            query = query.filter(
+                Orcamento.mes_referencia == mes
+            )
+
+        if ano is not None:
+            if ano < 2000 or ano > 2100:
+                return jsonify({"erro": "Ano inválido."}), 400
+
+            query = query.filter(
+                Orcamento.ano_referencia == ano
+            )
+
+        resultados = query.order_by(
+            Orcamento.ano_referencia.desc(),
+            Orcamento.mes_referencia.desc()
+        ).all()
 
         lista = [{
             "id_orcamento": orc.id_orcamento,
@@ -3241,239 +6242,470 @@ def api_orcamentos():
             "ano_referencia": orc.ano_referencia
         } for orc, cat in resultados]
 
-        return jsonify({"orcamentos": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar orçamentos: {str(e)}"}), 500
+        return jsonify({
+            "orcamentos": lista,
+            "total": len(lista)
+        }), 200
 
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar orçamentos.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar os orçamentos."
+        }), 500
 
 @app.route('/orcamentos/<int:id_orcamento>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_orcamento(id_orcamento):
-    orcamento = db_session.query(Orcamento).filter_by(id_orcamento=id_orcamento).first()
-    if not orcamento:
-        return jsonify({"erro": "Orçamento não encontrado."}), 404
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
-            if 'valor_limite' in dados and dados['valor_limite'] is not None:
-                orcamento.valor_limite = dados['valor_limite']
-            if 'mes_referencia' in dados and dados['mes_referencia'] is not None:
-                orcamento.mes_referencia = dados['mes_referencia']
-            if 'ano_referencia' in dados and dados['ano_referencia'] is not None:
-                orcamento.ano_referencia = dados['ano_referencia']
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-            db_session.commit()
-            return jsonify({"mensagem": "Orçamento atualizado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar orçamento: {str(e)}"}), 500
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
 
-    elif request.method == 'DELETE':
-        try:
-            db_session.delete(orcamento)
-            db_session.commit()
-            return jsonify({"mensagem": "Orçamento deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar orçamento: {str(e)}"}), 500
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
 
-    return jsonify({"erro": "Método não permitido."}), 405
+        # 2. BUSCAR ORÇAMENTO
+        orcamento = db_session.query(Orcamento).filter_by(
+            id_orcamento=id_orcamento
+        ).first()
 
-@app.route('/metas_financeiras', methods=['GET', 'POST'])
-@jwt_required()
-def api_metas_financeiras():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
-            nome_meta = (dados.get('nome_meta') or '').strip()
-            valor_objetivo = dados.get('valor_objetivo')
+        if not orcamento:
+            return jsonify({"erro": "Orçamento não encontrado."}), 404
 
-            if not all([fk_id_usuario, nome_meta, valor_objetivo is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_usuario', 'nome_meta' e 'valor_objetivo'."}), 400
+        # 3. VERIFICAR PERMISSÃO
+        if (
+            usuario_logado.perfil != "admin"
+            and orcamento.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Você não tem permissão para gerenciar este orçamento."
+            }), 403
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
+        # PUT: ATUALIZAR ORÇAMENTO
+        if request.method == 'PUT':
+            dados = request.get_json(silent=True)
 
-            valor_atual = float(dados.get('valor_atual') or 0)
-            v_obj = float(valor_objetivo)
-            status = (dados.get('status') or ('CONCLUIDA' if valor_atual >= v_obj else 'EM_ANDAMENTO')).strip().upper()
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({"erro": "Envie os dados para atualização em JSON."}), 400
 
-            try:
-                data_inicio = datetime.fromisoformat(dados['data_inicio']) if dados.get('data_inicio') else datetime.now()
-                data_limite = datetime.fromisoformat(dados['data_limite']) if dados.get('data_limite') else None
-            except ValueError:
-                return jsonify({"erro": "Formato de data inválido. Use 'YYYY-MM-DD'."}), 400
+            # 4. VALIDAR VALOR LIMITE
+            if 'valor_limite' in dados:
+                try:
+                    valor_limite = Decimal(str(dados['valor_limite']))
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({"erro": "Valor limite inválido."}), 400
 
-            nova_meta = Meta_financeira(
-                fk_id_usuario=fk_id_usuario,
-                nome_meta=nome_meta,
-                descricao=dados.get('descricao'),
-                valor_objetivo=v_obj,
-                valor_atual=valor_atual,
-                data_inicio=data_inicio,
-                data_limite=data_limite,
-                status=status
-            )
+                if not valor_limite.is_finite() or valor_limite <= 0:
+                    return jsonify({
+                        "erro": "O valor limite deve ser maior que zero."
+                    }), 400
 
-            db_session.add(nova_meta)
+                orcamento.valor_limite = valor_limite.quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            # 5. VALIDAR MÊS
+            if 'mes_referencia' in dados:
+                mes = dados['mes_referencia']
+
+                if (
+                    isinstance(mes, bool)
+                    or not isinstance(mes, int)
+                    or mes < 1
+                    or mes > 12
+                ):
+                    return jsonify({
+                        "erro": "Mês de referência deve estar entre 1 e 12."
+                    }), 400
+
+                orcamento.mes_referencia = mes
+
+            # 6. VALIDAR ANO
+            if 'ano_referencia' in dados:
+                ano = dados['ano_referencia']
+
+                if (
+                    isinstance(ano, bool)
+                    or not isinstance(ano, int)
+                    or ano < 2000
+                    or ano > 2100
+                ):
+                    return jsonify({"erro": "Ano de referência inválido."}), 400
+
+                orcamento.ano_referencia = ano
+
+            # 7. VERIFICAR DUPLICIDADE
+            existente = db_session.query(Orcamento).filter(
+                Orcamento.fk_id_usuario == orcamento.fk_id_usuario,
+                Orcamento.fk_id_categoria == orcamento.fk_id_categoria,
+                Orcamento.mes_referencia == orcamento.mes_referencia,
+                Orcamento.ano_referencia == orcamento.ano_referencia,
+                Orcamento.id_orcamento != orcamento.id_orcamento
+            ).first()
+
+            if existente:
+                db_session.rollback()
+                return jsonify({
+                    "erro": "Já existe um orçamento para esta categoria neste mês e ano."
+                }), 409
+
             db_session.commit()
 
             return jsonify({
-                "mensagem": "Meta financeira criada com sucesso!",
-                "id_meta": nova_meta.id_meta,
-                "nome_meta": nova_meta.nome_meta,
-                "valor_objetivo": float(nova_meta.valor_objetivo),
-                "valor_atual": float(nova_meta.valor_atual),
-                "status": nova_meta.status
-            }), 201
+                "mensagem": "Orçamento atualizado com sucesso!",
+                "id_orcamento": orcamento.id_orcamento,
+                "valor_limite": float(orcamento.valor_limite),
+                "mes_referencia": orcamento.mes_referencia,
+                "ano_referencia": orcamento.ano_referencia
+            }), 200
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao criar meta financeira: {str(e)}"}), 500
+        # DELETE: EXCLUIR ORÇAMENTO
+        elif request.method == 'DELETE':
+            db_session.delete(orcamento)
+            db_session.commit()
 
-    # GET: Listagem com cálculo de porcentagem atingida
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
-    status = request.args.get('status', '').strip().upper()
+            return jsonify({
+                "mensagem": "Orçamento deletado com sucesso!"
+            }), 200
 
-    try:
-        query = db_session.query(Meta_financeira)
-        if fk_id_usuario:
-            query = query.filter_by(fk_id_usuario=fk_id_usuario)
-        if status:
-            query = query.filter_by(status=status)
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar orçamento.")
 
-        resultados = query.order_by(Meta_financeira.id_meta.desc()).all()
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar o orçamento."
+        }), 500
 
-        lista = []
-        for m in resultados:
-            v_obj = float(m.valor_objetivo)
-            v_atual = float(m.valor_atual)
-            progresso = round((v_atual / v_obj) * 100, 2) if v_obj > 0 else 0.0
-
-            lista.append({
-                "id_meta": m.id_meta,
-                "fk_id_usuario": m.fk_id_usuario,
-                "nome_meta": m.nome_meta,
-                "descricao": m.descricao,
-                "valor_objetivo": v_obj,
-                "valor_atual": v_atual,
-                "progresso_percentual": progresso,
-                "data_inicio": m.data_inicio.isoformat() if m.data_inicio else None,
-                "data_limite": m.data_limite.isoformat() if m.data_limite else None,
-                "status": m.status
-            })
-
-        return jsonify({"metas_financeiras": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar metas financeiras: {str(e)}"}), 500
 
 @app.route('/metas_financeiras/<int:id_meta>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_meta_financeira(id_meta):
-    meta = db_session.query(Meta_financeira).filter_by(id_meta=id_meta).first()
-    if not meta:
-        return jsonify({"erro": "Meta financeira não encontrada."}), 404
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-            if 'nome_meta' in dados and dados['nome_meta']:
-                meta.nome_meta = dados['nome_meta'].strip()
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # 2. BUSCAR META FINANCEIRA
+        meta = db_session.query(Meta_financeira).filter_by(
+            id_meta=id_meta
+        ).first()
+
+        if not meta:
+            return jsonify({"erro": "Meta financeira não encontrada."}), 404
+
+        # 3. VERIFICAR PERMISSÃO
+        if (
+            usuario_logado.perfil != "admin"
+            and meta.fk_id_usuario != usuario_logado.id_usuario
+        ):
+            return jsonify({
+                "erro": "Você não tem permissão para gerenciar esta meta."
+            }), 403
+
+        # PUT: ATUALIZAR META FINANCEIRA
+        if request.method == 'PUT':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Envie os dados para atualização em JSON."
+                }), 400
+
+            # 4. VALIDAR NOME DA META
+            if 'nome_meta' in dados:
+                nome_meta = dados['nome_meta']
+
+                if not isinstance(nome_meta, str) or not nome_meta.strip():
+                    return jsonify({"erro": "Nome da meta inválido."}), 400
+
+                nome_meta = nome_meta.strip()
+
+                if len(nome_meta) > 150:
+                    return jsonify({
+                        "erro": "O nome da meta deve ter até 150 caracteres."
+                    }), 400
+
+                meta.nome_meta = nome_meta
+
+            # 5. VALIDAR DESCRIÇÃO
             if 'descricao' in dados:
-                meta.descricao = dados['descricao']
-            if 'valor_objetivo' in dados and dados['valor_objetivo'] is not None:
-                meta.valor_objetivo = dados['valor_objetivo']
-            if 'valor_atual' in dados and dados['valor_atual'] is not None:
-                meta.valor_atual = dados['valor_atual']
+                descricao = dados['descricao']
+
+                if descricao is not None and not isinstance(descricao, str):
+                    return jsonify({
+                        "erro": "A descrição deve ser um texto."
+                    }), 400
+
+                meta.descricao = descricao
+
+            # 6. VALIDAR VALOR OBJETIVO
+            if 'valor_objetivo' in dados:
+                try:
+                    valor_objetivo = Decimal(str(dados['valor_objetivo']))
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({"erro": "Valor objetivo inválido."}), 400
+
+                if not valor_objetivo.is_finite() or valor_objetivo <= 0:
+                    return jsonify({
+                        "erro": "O valor objetivo deve ser maior que zero."
+                    }), 400
+
+                meta.valor_objetivo = valor_objetivo.quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            # 7. VALIDAR VALOR ATUAL
+            if 'valor_atual' in dados:
+                try:
+                    valor_atual = Decimal(str(dados['valor_atual']))
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({"erro": "Valor atual inválido."}), 400
+
+                if not valor_atual.is_finite() or valor_atual < 0:
+                    return jsonify({
+                        "erro": "O valor atual não pode ser negativo."
+                    }), 400
+
+                meta.valor_atual = valor_atual.quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            # 8. VALIDAR DATA LIMITE
             if 'data_limite' in dados:
-                meta.data_limite = datetime.fromisoformat(dados['data_limite']) if dados['data_limite'] else None
-            if 'status' in dados and dados['status']:
-                meta.status = dados['status'].strip().upper()
+                try:
+                    data_limite = (
+                        datetime.fromisoformat(dados['data_limite'])
+                        if dados['data_limite']
+                        else None
+                    )
+                except (ValueError, TypeError):
+                    return jsonify({
+                        "erro": "Data limite inválida. Utilize YYYY-MM-DD."
+                    }), 400
+
+                if data_limite and data_limite.date() < meta.data_inicio.date():
+                    return jsonify({
+                        "erro": "A data limite não pode ser anterior à data de início."
+                    }), 400
+
+                meta.data_limite = data_limite
+
+            # 9. CALCULAR STATUS AUTOMATICAMENTE
+            if meta.valor_atual >= meta.valor_objetivo:
+                meta.status = "CONCLUIDA"
+            else:
+                meta.status = "EM_ANDAMENTO"
 
             db_session.commit()
-            return jsonify({"mensagem": "Meta financeira atualizada com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar meta: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
-            # Remove os aportes vinculados antes de excluir a meta
-            db_session.query(Aporte_meta).filter_by(fk_id_meta=id_meta).delete()
+            progresso = min(
+                float(meta.valor_atual / meta.valor_objetivo * 100),
+                100.0
+            )
+
+            return jsonify({
+                "mensagem": "Meta financeira atualizada com sucesso!",
+                "id_meta": meta.id_meta,
+                "nome_meta": meta.nome_meta,
+                "valor_objetivo": float(meta.valor_objetivo),
+                "valor_atual": float(meta.valor_atual),
+                "progresso_percentual": round(progresso, 2),
+                "data_limite": meta.data_limite.isoformat() if meta.data_limite else None,
+                "status": meta.status
+            }), 200
+
+        # DELETE: EXCLUIR META FINANCEIRA
+        elif request.method == 'DELETE':
+
+            # 10. EXCLUIR APORTES VINCULADOS
+            db_session.query(Aporte_meta).filter_by(
+                fk_id_meta=id_meta
+            ).delete(synchronize_session=False)
+
+            # 11. EXCLUIR META
             db_session.delete(meta)
             db_session.commit()
-            return jsonify({"mensagem": "Meta financeira e seus aportes foram deletados com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar meta: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Meta financeira e seus aportes foram deletados com sucesso!"
+            }), 200
 
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar meta financeira.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar a meta financeira."
+        }), 500
 
 @app.route('/aportes_metas', methods=['GET', 'POST'])
 @jwt_required()
 def api_aportes_metas():
-    if request.method == 'POST':
-        try:
-            dados = request.get_json(silent=True) or {}
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
+
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
+
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
+
+        # POST: REGISTRAR APORTE
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
+
             fk_id_meta = dados.get('fk_id_meta')
             valor = dados.get('valor')
             descricao = dados.get('descricao')
 
-            if not fk_id_meta or valor is None:
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_meta' e 'valor'."}), 400
+            if fk_id_meta is None or valor is None:
+                return jsonify({
+                    "erro": "Campos obrigatórios: 'fk_id_meta' e 'valor'."
+                }), 400
 
-            meta = db_session.query(Meta_financeira).filter_by(id_meta=fk_id_meta).first()
+            if (
+                isinstance(fk_id_meta, bool)
+                or not isinstance(fk_id_meta, int)
+                or fk_id_meta <= 0
+            ):
+                return jsonify({"erro": "ID da meta inválido."}), 400
+
+            # 2. BUSCAR META
+            meta = db_session.query(Meta_financeira).filter_by(
+                id_meta=fk_id_meta
+            ).first()
+
             if not meta:
-                return jsonify({"erro": f"Meta financeira ID '{fk_id_meta}' não encontrada."}), 404
+                return jsonify({"erro": "Meta financeira não encontrada."}), 404
 
-            valor_aporte = float(valor)
-            if valor_aporte <= 0:
-                return jsonify({"erro": "O valor do aporte deve ser maior que zero."}), 400
+            # 3. VERIFICAR PROPRIETÁRIO DA META
+            if (
+                usuario_logado.perfil != "admin"
+                and meta.fk_id_usuario != usuario_logado.id_usuario
+            ):
+                return jsonify({
+                    "erro": "Você não tem permissão para realizar aportes nesta meta."
+                }), 403
 
+            # 4. VALIDAR VALOR DO APORTE
+            try:
+                valor_aporte = Decimal(str(valor))
+            except (InvalidOperation, ValueError, TypeError):
+                return jsonify({"erro": "Valor do aporte inválido."}), 400
+
+            if not valor_aporte.is_finite() or valor_aporte <= 0:
+                return jsonify({
+                    "erro": "O valor do aporte deve ser maior que zero."
+                }), 400
+
+            valor_aporte = valor_aporte.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 5. VALIDAR DESCRIÇÃO
+            if descricao is not None and not isinstance(descricao, str):
+                return jsonify({
+                    "erro": "A descrição deve ser um texto."
+                }), 400
+
+            # 6. REGISTRAR APORTE
             novo_aporte = Aporte_meta(
-                fk_id_meta=fk_id_meta,
+                fk_id_meta=meta.id_meta,
                 valor=valor_aporte,
                 descricao=descricao
             )
+
             db_session.add(novo_aporte)
 
-            # Atualiza automaticamente o saldo acumulado da meta
-            novo_saldo_meta = float(meta.valor_atual) + valor_aporte
+            # 7. ATUALIZAR VALOR ACUMULADO DA META
+            novo_saldo_meta = (
+                Decimal(str(meta.valor_atual)) + valor_aporte
+            ).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
             meta.valor_atual = novo_saldo_meta
 
-            if novo_saldo_meta >= float(meta.valor_objetivo):
-                meta.status = 'CONCLUIDA'
+            # 8. ATUALIZAR STATUS DA META
+            if novo_saldo_meta >= Decimal(str(meta.valor_objetivo)):
+                meta.status = "CONCLUIDA"
+            else:
+                meta.status = "EM_ANDAMENTO"
 
             db_session.commit()
+
+            progresso = min(
+                float(
+                    novo_saldo_meta /
+                    Decimal(str(meta.valor_objetivo)) * 100
+                ),
+                100.0
+            )
 
             return jsonify({
                 "mensagem": "Aporte registrado e saldo da meta atualizado com sucesso!",
                 "id_aporte": novo_aporte.id_aporte,
                 "fk_id_meta": meta.id_meta,
-                "valor_aportado": valor_aporte,
-                "novo_valor_atual_meta": novo_saldo_meta,
+                "valor_aportado": float(valor_aporte),
+                "novo_valor_atual_meta": float(novo_saldo_meta),
+                "progresso_percentual": round(progresso, 2),
                 "status_meta": meta.status,
                 "data_aporte": novo_aporte.data_aporte.isoformat() if novo_aporte.data_aporte else None
             }), 201
 
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao registrar aporte: {str(e)}"}), 500
+        # GET: LISTAR APORTES
+        fk_id_meta = request.args.get('fk_id_meta', type=int)
 
-    # GET: Listagem de aportes (com filtro por meta)
-    fk_id_meta = request.args.get('fk_id_meta', type=int)
+        query = db_session.query(Aporte_meta).join(
+            Meta_financeira,
+            Aporte_meta.fk_id_meta == Meta_financeira.id_meta
+        )
 
-    try:
-        query = db_session.query(Aporte_meta)
-        if fk_id_meta:
-            query = query.filter_by(fk_id_meta=fk_id_meta)
+        # 9. RESTRINGIR ACESSO AOS APORTES
+        if usuario_logado.perfil != "admin":
+            query = query.filter(
+                Meta_financeira.fk_id_usuario == usuario_logado.id_usuario
+            )
 
-        resultados = query.order_by(Aporte_meta.data_aporte.desc()).all()
+        # 10. FILTRAR POR META
+        if fk_id_meta is not None:
+            if fk_id_meta <= 0:
+                return jsonify({"erro": "ID da meta inválido."}), 400
+
+            query = query.filter(
+                Aporte_meta.fk_id_meta == fk_id_meta
+            )
+
+        resultados = query.order_by(
+            Aporte_meta.data_aporte.desc()
+        ).all()
 
         lista = [{
             "id_aporte": ap.id_aporte,
@@ -3483,94 +6715,337 @@ def api_aportes_metas():
             "data_aporte": ap.data_aporte.isoformat() if ap.data_aporte else None
         } for ap in resultados]
 
-        return jsonify({"aportes_metas": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar aportes: {str(e)}"}), 500
+        return jsonify({
+            "aportes_metas": lista,
+            "total": len(lista)
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar aportes das metas.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar os aportes."
+        }), 500
 
 
-@app.route('/aportes_metas/<int:id_aporte>', methods=['PUT', 'DELETE'])
+@app.route('/metas_financeiras', methods=['GET', 'POST'])
 @jwt_required()
-def gerenciar_aporte_meta(id_aporte):
-    aporte = db_session.query(Aporte_meta).filter_by(id_aporte=id_aporte).first()
-    if not aporte:
-        return jsonify({"erro": "Aporte não encontrado."}), 404
+def api_metas_financeiras():
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-    meta = db_session.query(Meta_financeira).filter_by(id_meta=aporte.fk_id_meta).first()
+    try:
+        # 1. IDENTIFICAR USUÁRIO AUTENTICADO
+        usuario_logado_id = get_jwt_identity()
 
-    if request.method == 'PUT':
-        try:
-            dados = request.get_json(silent=True) or {}
+        usuario_logado = db_session.query(Usuario).filter_by(
+            id_usuario=usuario_logado_id
+        ).first()
 
-            if 'valor' in dados and dados['valor'] is not None:
-                novo_valor = float(dados['valor'])
-                diferenca = novo_valor - float(aporte.valor)
-                aporte.valor = novo_valor
+        if not usuario_logado:
+            return jsonify({"erro": "Usuário não encontrado."}), 404
 
-                if meta:
-                    meta.valor_atual = max(0.0, float(meta.valor_atual) + diferenca)
-                    meta.status = 'CONCLUIDA' if float(meta.valor_atual) >= float(meta.valor_objetivo) else 'EM_ANDAMENTO'
+        # POST: CRIAR META FINANCEIRA
+        if request.method == 'POST':
+            dados = request.get_json(silent=True)
 
-            if 'descricao' in dados:
-                aporte.descricao = dados['descricao']
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "Envie um JSON válido."}), 400
 
+            nome_meta = dados.get('nome_meta')
+
+            if not isinstance(nome_meta, str) or not nome_meta.strip():
+                return jsonify({"erro": "O nome da meta é obrigatório."}), 400
+
+            nome_meta = nome_meta.strip()
+
+            if len(nome_meta) > 150:
+                return jsonify({
+                    "erro": "O nome da meta deve ter até 150 caracteres."
+                }), 400
+
+            # 2. VALIDAR VALOR OBJETIVO
+            try:
+                valor_objetivo = Decimal(str(dados.get('valor_objetivo')))
+            except (InvalidOperation, ValueError, TypeError):
+                return jsonify({"erro": "Valor objetivo inválido."}), 400
+
+            if not valor_objetivo.is_finite() or valor_objetivo <= 0:
+                return jsonify({
+                    "erro": "O valor objetivo deve ser maior que zero."
+                }), 400
+
+            valor_objetivo = valor_objetivo.quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 3. VALIDAR DESCRIÇÃO
+            descricao = dados.get('descricao')
+
+            if descricao is not None and not isinstance(descricao, str):
+                return jsonify({
+                    "erro": "A descrição deve ser um texto."
+                }), 400
+
+            # 4. VALIDAR DATA DE INÍCIO
+            try:
+                data_inicio = (
+                    datetime.fromisoformat(dados['data_inicio'])
+                    if dados.get('data_inicio')
+                    else datetime.now()
+                )
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "Data de início inválida. Utilize YYYY-MM-DD."
+                }), 400
+
+            # 5. VALIDAR DATA LIMITE
+            try:
+                data_limite = (
+                    datetime.fromisoformat(dados['data_limite'])
+                    if dados.get('data_limite')
+                    else None
+                )
+            except (ValueError, TypeError):
+                return jsonify({
+                    "erro": "Data limite inválida. Utilize YYYY-MM-DD."
+                }), 400
+
+            if data_limite and data_limite.date() < data_inicio.date():
+                return jsonify({
+                    "erro": "A data limite não pode ser anterior à data de início."
+                }), 400
+
+            # 6. CRIAR META COM SALDO INICIAL ZERO
+            nova_meta = Meta_financeira(
+                fk_id_usuario=usuario_logado.id_usuario,
+                nome_meta=nome_meta,
+                descricao=descricao,
+                valor_objetivo=valor_objetivo,
+                valor_atual=Decimal("0.00"),
+                data_inicio=data_inicio,
+                data_limite=data_limite,
+                status="EM_ANDAMENTO"
+            )
+
+            db_session.add(nova_meta)
             db_session.commit()
-            return jsonify({"mensagem": "Aporte atualizado e saldo da meta recalculado!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar aporte: {str(e)}"}), 500
 
-    elif request.method == 'DELETE':
-        try:
-            if meta:
-                meta.valor_atual = max(0.0, float(meta.valor_atual) - float(aporte.valor))
-                if float(meta.valor_atual) < float(meta.valor_objetivo) and meta.status == 'CONCLUIDA':
-                    meta.status = 'EM_ANDAMENTO'
+            return jsonify({
+                "mensagem": "Meta financeira criada com sucesso!",
+                "id_meta": nova_meta.id_meta,
+                "nome_meta": nova_meta.nome_meta,
+                "descricao": nova_meta.descricao,
+                "valor_objetivo": float(nova_meta.valor_objetivo),
+                "valor_atual": 0.0,
+                "progresso_percentual": 0.0,
+                "data_inicio": nova_meta.data_inicio.isoformat(),
+                "data_limite": nova_meta.data_limite.isoformat() if nova_meta.data_limite else None,
+                "status": nova_meta.status
+            }), 201
 
-            db_session.delete(aporte)
-            db_session.commit()
-            return jsonify({"mensagem": "Aporte deletado e valor estornado da meta com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar aporte: {str(e)}"}), 500
+        # GET: LISTAR METAS FINANCEIRAS
+        fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+        status = request.args.get('status', '').strip().upper()
 
-    return jsonify({"erro": "Método não permitido."}), 405
+        query = db_session.query(Meta_financeira)
+
+        # 7. RESTRINGIR ACESSO ÀS METAS
+        if usuario_logado.perfil == "admin":
+            if fk_id_usuario is not None:
+                query = query.filter(
+                    Meta_financeira.fk_id_usuario == fk_id_usuario
+                )
+        else:
+            query = query.filter(
+                Meta_financeira.fk_id_usuario == usuario_logado.id_usuario
+            )
+
+        # 8. VALIDAR FILTRO DE STATUS
+        if status:
+            if status not in ["CONCLUIDA", "EM_ANDAMENTO"]:
+                return jsonify({"erro": "Status inválido."}), 400
+
+            query = query.filter(
+                Meta_financeira.status == status
+            )
+
+        resultados = query.order_by(
+            Meta_financeira.id_meta.desc()
+        ).all()
+
+        lista = []
+
+        for meta in resultados:
+
+            # 9. CALCULAR SALDO PELA SOMA DOS APORTES
+            soma_aportes = db_session.query(
+                func.coalesce(func.sum(Aporte_meta.valor), 0)
+            ).filter_by(
+                fk_id_meta=meta.id_meta
+            ).scalar()
+
+            valor_atual = Decimal(str(soma_aportes)).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
+            )
+
+            # 10. ATUALIZAR SALDO E STATUS
+            valor_objetivo = Decimal(str(meta.valor_objetivo))
+
+            meta.valor_atual = valor_atual
+
+            if valor_atual >= valor_objetivo:
+                meta.status = "CONCLUIDA"
+            else:
+                meta.status = "EM_ANDAMENTO"
+
+            progresso = min(
+                float((valor_atual / valor_objetivo) * 100),
+                100.0
+            )
+
+            lista.append({
+                "id_meta": meta.id_meta,
+                "fk_id_usuario": meta.fk_id_usuario,
+                "nome_meta": meta.nome_meta,
+                "descricao": meta.descricao,
+                "valor_objetivo": float(valor_objetivo),
+                "valor_atual": float(valor_atual),
+                "progresso_percentual": round(progresso, 2),
+                "data_inicio": meta.data_inicio.isoformat() if meta.data_inicio else None,
+                "data_limite": meta.data_limite.isoformat() if meta.data_limite else None,
+                "status": meta.status
+            })
+
+        # 11. SALVAR SALDOS RECALCULADOS
+        db_session.commit()
+
+        return jsonify({
+            "metas_financeiras": lista,
+            "total": len(lista)
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao gerenciar metas financeiras.")
+
+        return jsonify({
+            "erro": "Ocorreu um erro ao processar as metas financeiras."
+        }), 500
 
 
 @app.route('/planejamentos_financeiros', methods=['GET', 'POST'])
 @jwt_required()
 def api_planejamentos_financeiros():
+    id_usuario_logado = int(get_jwt_identity())
+
+    usuario_logado = db_session.query(Usuario).filter_by(
+        id_usuario=id_usuario_logado
+    ).first()
+
+    if not usuario_logado:
+        return jsonify({"erro": "Usuário autenticado não encontrado."}), 404
+
+    # POST: CRIAR PLANEJAMENTO FINANCEIRO
     if request.method == 'POST':
         try:
-            dados = request.get_json(silent=True) or {}
-            fk_id_usuario = dados.get('fk_id_usuario')
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict):
+                return jsonify({"erro": "JSON inválido ou não informado."}), 400
+
             renda_mensal = dados.get('renda_mensal')
             gasto_mensal = dados.get('gasto_mensal_estimado')
 
-            if not all([fk_id_usuario, renda_mensal is not None, gasto_mensal is not None]):
-                return jsonify({"erro": "Campos obrigatórios: 'fk_id_usuario', 'renda_mensal' e 'gasto_mensal_estimado'."}), 400
+            if renda_mensal is None or gasto_mensal is None:
+                return jsonify({
+                    "erro": "Campos obrigatórios: 'renda_mensal' e 'gasto_mensal_estimado'."
+                }), 400
 
-            usuario = db_session.query(Usuario).filter_by(id_usuario=fk_id_usuario).first()
-            if not usuario:
-                return jsonify({"erro": f"Usuário ID '{fk_id_usuario}' não encontrado."}), 404
+            try:
+                renda = Decimal(str(renda_mensal))
+                gasto = Decimal(str(gasto_mensal))
 
-            renda = float(renda_mensal)
-            gasto = float(gasto_mensal)
+                if not renda.is_finite() or not gasto.is_finite():
+                    raise InvalidOperation
 
-            # Cálculos automáticos se não forem informados no JSON
-            sobra = max(0.0, renda - gasto)
-            perc_poupanca = (
-                float(dados['percentual_poupanca'])
-                if dados.get('percentual_poupanca') is not None
-                else (round((sobra / renda) * 100, 2) if renda > 0 else 0.0)
-            )
-            reserva_emergencia = (
-                float(dados['valor_reserva_emergencia'])
-                if dados.get('valor_reserva_emergencia') is not None
-                else round(gasto * 6, 2)  # Padrão de 6 meses de despesas
-            )
+                renda = renda.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                gasto = gasto.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            except (InvalidOperation, ValueError, TypeError):
+                return jsonify({
+                    "erro": "Renda e gasto devem ser valores numéricos válidos."
+                }), 400
+
+            if renda <= 0:
+                return jsonify({"erro": "A renda mensal deve ser maior que zero."}), 400
+
+            if gasto < 0:
+                return jsonify({"erro": "O gasto mensal não pode ser negativo."}), 400
+
+            # CALCULAR PERCENTUAL DE POUPANÇA
+            sobra = max(Decimal("0.00"), renda - gasto)
+
+            if dados.get('percentual_poupanca') is not None:
+                try:
+                    perc_poupanca = Decimal(str(dados['percentual_poupanca']))
+
+                    if not perc_poupanca.is_finite():
+                        raise InvalidOperation
+
+                    if perc_poupanca < 0 or perc_poupanca > 100:
+                        return jsonify({
+                            "erro": "O percentual de poupança deve estar entre 0 e 100."
+                        }), 400
+
+                    perc_poupanca = perc_poupanca.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "Percentual de poupança inválido."
+                    }), 400
+            else:
+                perc_poupanca = (
+                    (sobra / renda) * Decimal("100")
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            # CALCULAR RESERVA DE EMERGÊNCIA
+            if dados.get('valor_reserva_emergencia') is not None:
+                try:
+                    reserva_emergencia = Decimal(
+                        str(dados['valor_reserva_emergencia'])
+                    )
+
+                    if not reserva_emergencia.is_finite():
+                        raise InvalidOperation
+
+                    reserva_emergencia = reserva_emergencia.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "Valor da reserva de emergência inválido."
+                    }), 400
+            else:
+                reserva_emergencia = (gasto * Decimal("6")).quantize(
+                    Decimal("0.01"),
+                    rounding=ROUND_HALF_UP
+                )
+
+            if reserva_emergencia < 0:
+                return jsonify({
+                    "erro": "A reserva de emergência não pode ser negativa."
+                }), 400
 
             novo_planejamento = Planejamento_financeiro(
-                fk_id_usuario=fk_id_usuario,
+                fk_id_usuario=id_usuario_logado,
                 renda_mensal=renda,
                 gasto_mensal_estimado=gasto,
                 percentual_poupanca=perc_poupanca,
@@ -3583,25 +7058,42 @@ def api_planejamentos_financeiros():
             return jsonify({
                 "mensagem": "Planejamento financeiro criado com sucesso!",
                 "id_planejamento": novo_planejamento.id_planejamento,
+                "fk_id_usuario": novo_planejamento.fk_id_usuario,
                 "renda_mensal": float(novo_planejamento.renda_mensal),
                 "gasto_mensal_estimado": float(novo_planejamento.gasto_mensal_estimado),
                 "percentual_poupanca": float(novo_planejamento.percentual_poupanca),
                 "valor_reserva_emergencia": float(novo_planejamento.valor_reserva_emergencia),
-                "data_atualizacao": novo_planejamento.data_atualizacao.isoformat() if novo_planejamento.data_atualizacao else None
+                "data_atualizacao": (
+                    novo_planejamento.data_atualizacao.isoformat()
+                    if novo_planejamento.data_atualizacao else None
+                )
             }), 201
 
-        except Exception as e:
+        except Exception:
             db_session.rollback()
-            return jsonify({"erro": f"Erro ao criar planejamento financeiro: {str(e)}"}), 500
+            app.logger.exception("Erro ao criar planejamento financeiro.")
+            return jsonify({
+                "erro": "Não foi possível criar o planejamento financeiro."
+            }), 500
 
-    # GET: Listagem
-    fk_id_usuario = request.args.get('fk_id_usuario', type=int)
+    # GET: LISTAR PLANEJAMENTOS FINANCEIROS
     try:
-        query = db_session.query(Planejamento_financeiro)
-        if fk_id_usuario:
-            query = query.filter_by(fk_id_usuario=fk_id_usuario)
+        fk_id_usuario = request.args.get('fk_id_usuario', type=int)
 
-        resultados = query.order_by(Planejamento_financeiro.data_atualizacao.desc()).all()
+        query = db_session.query(Planejamento_financeiro)
+
+        # ADMIN: PODE VISUALIZAR TODOS OU FILTRAR POR USUÁRIO
+        if usuario_logado.perfil == "admin":
+            if fk_id_usuario is not None:
+                query = query.filter_by(fk_id_usuario=fk_id_usuario)
+
+        # USUÁRIO COMUM: VISUALIZA SOMENTE OS PRÓPRIOS PLANEJAMENTOS
+        else:
+            query = query.filter_by(fk_id_usuario=id_usuario_logado)
+
+        resultados = query.order_by(
+            Planejamento_financeiro.data_atualizacao.desc()
+        ).all()
 
         lista = [{
             "id_planejamento": p.id_planejamento,
@@ -3610,48 +7102,182 @@ def api_planejamentos_financeiros():
             "gasto_mensal_estimado": float(p.gasto_mensal_estimado),
             "percentual_poupanca": float(p.percentual_poupanca),
             "valor_reserva_emergencia": float(p.valor_reserva_emergencia),
-            "data_atualizacao": p.data_atualizacao.isoformat() if p.data_atualizacao else None
+            "data_atualizacao": (
+                p.data_atualizacao.isoformat()
+                if p.data_atualizacao else None
+            )
         } for p in resultados]
 
-        return jsonify({"planejamentos": lista, "total": len(lista)}), 200
-    except Exception as e:
-        return jsonify({"erro": f"Erro ao listar planejamentos: {str(e)}"}), 500
+        return jsonify({
+            "planejamentos": lista,
+            "total": len(lista)
+        }), 200
+
+    except Exception:
+        app.logger.exception("Erro ao listar planejamentos financeiros.")
+        return jsonify({
+            "erro": "Não foi possível listar os planejamentos financeiros."
+        }), 500
+
+
 
 @app.route('/planejamentos_financeiros/<int:id_planejamento>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_planejamento_financeiro(id_planejamento):
-    plan = db_session.query(Planejamento_financeiro).filter_by(id_planejamento=id_planejamento).first()
+    id_usuario_logado = int(get_jwt_identity())
+
+    usuario_logado = db_session.query(Usuario).filter_by(
+        id_usuario=id_usuario_logado
+    ).first()
+
+    if not usuario_logado:
+        return jsonify({"erro": "Usuário autenticado não encontrado."}), 404
+
+    plan = db_session.query(Planejamento_financeiro).filter_by(
+        id_planejamento=id_planejamento
+    ).first()
+
     if not plan:
         return jsonify({"erro": "Planejamento financeiro não encontrado."}), 404
 
+    # VERIFICAR PERMISSÃO
+    if (
+        usuario_logado.perfil != "admin"
+        and plan.fk_id_usuario != id_usuario_logado
+    ):
+        return jsonify({
+            "erro": "Você não tem permissão para gerenciar este planejamento."
+        }), 403
+
+    # PUT: ATUALIZAR PLANEJAMENTO FINANCEIRO
     if request.method == 'PUT':
         try:
-            dados = request.get_json(silent=True) or {}
-            if 'renda_mensal' in dados and dados['renda_mensal'] is not None:
-                plan.renda_mensal = dados['renda_mensal']
-            if 'gasto_mensal_estimado' in dados and dados['gasto_mensal_estimado'] is not None:
-                plan.gasto_mensal_estimado = dados['gasto_mensal_estimado']
-            if 'percentual_poupanca' in dados and dados['percentual_poupanca'] is not None:
-                plan.percentual_poupanca = dados['percentual_poupanca']
-            if 'valor_reserva_emergencia' in dados and dados['valor_reserva_emergencia'] is not None:
-                plan.valor_reserva_emergencia = dados['valor_reserva_emergencia']
+            dados = request.get_json(silent=True)
+
+            if not isinstance(dados, dict) or not dados:
+                return jsonify({
+                    "erro": "Informe os dados que deseja atualizar."
+                }), 400
+
+            # VALIDAR RENDA MENSAL
+            if 'renda_mensal' in dados:
+                try:
+                    renda = Decimal(str(dados['renda_mensal']))
+
+                    if not renda.is_finite() or renda <= 0:
+                        raise InvalidOperation
+
+                    plan.renda_mensal = renda.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "A renda mensal deve ser um valor válido maior que zero."
+                    }), 400
+
+            # VALIDAR GASTO MENSAL
+            if 'gasto_mensal_estimado' in dados:
+                try:
+                    gasto = Decimal(str(dados['gasto_mensal_estimado']))
+
+                    if not gasto.is_finite() or gasto < 0:
+                        raise InvalidOperation
+
+                    plan.gasto_mensal_estimado = gasto.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O gasto mensal deve ser um valor válido e não negativo."
+                    }), 400
+
+            # VALIDAR PERCENTUAL DE POUPANÇA
+            if 'percentual_poupanca' in dados:
+                try:
+                    percentual = Decimal(str(dados['percentual_poupanca']))
+
+                    if (
+                        not percentual.is_finite()
+                        or percentual < 0
+                        or percentual > 100
+                    ):
+                        raise InvalidOperation
+
+                    plan.percentual_poupanca = percentual.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "O percentual de poupança deve estar entre 0 e 100."
+                    }), 400
+
+            # VALIDAR RESERVA DE EMERGÊNCIA
+            if 'valor_reserva_emergencia' in dados:
+                try:
+                    reserva = Decimal(
+                        str(dados['valor_reserva_emergencia'])
+                    )
+
+                    if not reserva.is_finite() or reserva < 0:
+                        raise InvalidOperation
+
+                    plan.valor_reserva_emergencia = reserva.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({
+                        "erro": "A reserva de emergência deve ser um valor válido e não negativo."
+                    }), 400
 
             db_session.commit()
-            return jsonify({"mensagem": "Planejamento financeiro atualizado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao atualizar planejamento: {str(e)}"}), 500
 
+            return jsonify({
+                "mensagem": "Planejamento financeiro atualizado com sucesso!",
+                "id_planejamento": plan.id_planejamento,
+                "fk_id_usuario": plan.fk_id_usuario,
+                "renda_mensal": float(plan.renda_mensal),
+                "gasto_mensal_estimado": float(plan.gasto_mensal_estimado),
+                "percentual_poupanca": float(plan.percentual_poupanca),
+                "valor_reserva_emergencia": float(plan.valor_reserva_emergencia),
+                "data_atualizacao": (
+                    plan.data_atualizacao.isoformat()
+                    if plan.data_atualizacao else None
+                )
+            }), 200
+
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro ao atualizar planejamento financeiro.")
+            return jsonify({
+                "erro": "Não foi possível atualizar o planejamento financeiro."
+            }), 500
+
+    # DELETE: EXCLUIR PLANEJAMENTO FINANCEIRO
     elif request.method == 'DELETE':
         try:
             db_session.delete(plan)
             db_session.commit()
-            return jsonify({"mensagem": "Planejamento financeiro deletado com sucesso!"}), 200
-        except Exception as e:
-            db_session.rollback()
-            return jsonify({"erro": f"Erro ao deletar planejamento: {str(e)}"}), 500
 
-    return jsonify({"erro": "Método não permitido."}), 405
+            return jsonify({
+                "mensagem": "Planejamento financeiro deletado com sucesso!"
+            }), 200
+
+        except Exception:
+            db_session.rollback()
+            app.logger.exception("Erro ao excluir planejamento financeiro.")
+            return jsonify({
+                "erro": "Não foi possível excluir o planejamento financeiro."
+            }), 500
+
+
 
 @app.route('/postagens', methods=['GET', 'POST'])
 @jwt_required()
