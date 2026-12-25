@@ -307,6 +307,7 @@ def pagina_verificar_email():
     )
 
 
+
 @app.route('/confirmar-email', methods=['POST'])
 def verificar_email():
     try:
@@ -322,10 +323,12 @@ def verificar_email():
                 "msg": "Token de verificação não informado"
             }), 400
 
+        # GERAR HASH DO TOKEN
         token_hash = hashlib.sha256(
             token.encode('utf-8')
         ).hexdigest()
 
+        # BUSCAR USUARIO
         consulta = select(Usuario).where(
             Usuario.email_token_hash == token_hash
         )
@@ -339,14 +342,28 @@ def verificar_email():
                 "msg": "Link inválido ou já utilizado"
             }), 400
 
-        if (
-            not usuario.email_token_expira_em
-            or usuario.email_token_expira_em < datetime.now(timezone.utc)
-        ):
+        # VERIFICAR EXPIRACAO DO TOKEN
+        if not usuario.email_token_expira_em:
             return jsonify({
                 "msg": "Link expirado. Solicite um novo e-mail."
             }), 400
 
+        data_expiracao = usuario.email_token_expira_em
+
+        # AJUSTAR FUSO HORARIO
+        if data_expiracao.tzinfo is None:
+            data_expiracao = data_expiracao.replace(
+                tzinfo=timezone.utc
+            )
+
+        agora = datetime.now(timezone.utc)
+
+        if data_expiracao < agora:
+            return jsonify({
+                "msg": "Link expirado. Solicite um novo e-mail."
+            }), 400
+
+        # ATIVAR USUARIO
         usuario.email_verificado = True
         usuario.status = 'ATIVO'
 
@@ -369,6 +386,7 @@ def verificar_email():
 
     finally:
         db_session.remove()
+
 
 
 @app.route('/confirmar-alteracao-senha', methods=['GET'])
