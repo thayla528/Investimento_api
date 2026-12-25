@@ -104,17 +104,29 @@ def enviar_email_verificacao(usuario):
     # Gera um token seguro e aleatório
     token = secrets.token_urlsafe(32)
 
-    # Salva somente o hash do token no banco
+    # Salva somente o hash do token
     usuario.email_token_hash = hashlib.sha256(
         token.encode('utf-8')
     ).hexdigest()
 
     # Define validade de 30 minutos
-    usuario.email_token_expira_em = datetime.now(timezone.utc) + timedelta(minutes=30)
+    usuario.email_token_expira_em = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    )
+
+    # Verifica a URL configurada
+    app.logger.info("API_URL NO ENVIO: %s", API_URL)
 
     # Monta o link de confirmação
     link = f"{API_URL}/verificar-email?token={token}"
 
+    # Registra somente o domínio, sem expor o token
+    app.logger.info(
+        "DOMÍNIO DO LINK: %s",
+        link.split("?")[0]
+    )
+
+    # Monta o email
     mensagem = Message(
         subject="Confirme seu e-mail - Precision Invest",
         recipients=[usuario.email]
@@ -136,9 +148,10 @@ Se você não realizou esse cadastro, ignore esta mensagem.
 Precision Invest
 """
 
+    # Envia o email
     mail.send(mensagem)
 
-
+    app.logger.info("EMAIL DE VERIFICAÇÃO ENVIADO COM SUCESSO")
 def enviar_email_alteracao_senha(usuario):
     token = secrets.token_urlsafe(32)
 
