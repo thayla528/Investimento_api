@@ -97,6 +97,7 @@ API_URL = os.getenv(
     'http://127.0.0.1:5000'
 ).rstrip('/')
 
+print("API_URL CONFIGURADA:", API_URL)
 
 
 def enviar_email_verificacao(usuario):
