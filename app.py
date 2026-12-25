@@ -26,7 +26,8 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from models import (
     db_session,
     Investimento,
-    Renda_fixa
+    Renda_fixa,
+    inicializar_banco
 )
 from sqlalchemy.exc import IntegrityError
 
@@ -8474,5 +8475,7 @@ def gerenciar_notificacao(id_notificacao):
 
 
 
+inicializar_banco()
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=False)
