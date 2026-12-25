@@ -57,10 +57,17 @@ load_dotenv()
 # Carregar variáveis de ambiente
 load_dotenv()
 
+
 app = Flask(__name__)
 
-# Chaves secretas
-# CONFIGURAÇÃO DE EMAIL - BREVO
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(minutes=30)
+
+app.config['JWT_TOKEN_LOCATION'] = ['headers']
+app.config['JWT_HEADER_NAME'] = 'Authorization'
+app.config['JWT_HEADER_TYPE'] = 'Bearer'
+
 app.config['MAIL_SERVER'] = 'smtp-relay.brevo.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
@@ -70,18 +77,20 @@ app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD')
 app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER')
 
-mail = Mail(app)
-
-# Verificar se as chaves foram configuradas
 if not app.config['SECRET_KEY'] or not app.config['JWT_SECRET_KEY']:
-    raise RuntimeError("SECRET_KEY e JWT_SECRET_KEY devem estar configuradas no arquivo .env")
+    raise RuntimeError("SECRET_KEY e JWT_SECRET_KEY devem estar configuradas")
 
+mail = Mail(app)
 jwt = JWTManager(app)
+
 
 
 DESVIAR_PROXY = {"http": None, "https": None}
 
-API_URL ='http://192.168.0.34:5000'
+API_URL = os.getenv(
+    'API_URL',
+    'http://127.0.0.1:5000'
+).rstrip('/')
 
 
 def enviar_email_verificacao(usuario):
