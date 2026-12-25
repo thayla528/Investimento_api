@@ -276,10 +276,14 @@ def login():
 
     finally:
         db_session.remove()
-
 @app.route('/verificar-email', methods=['GET'])
 def pagina_verificar_email():
     token = request.args.get('token', '').strip()
+
+    app.logger.info(
+        "VERIFICACAO: token recebido? %s",
+        bool(token)
+    )
 
     if not token:
         return "Link de confirmação inválido.", 400
