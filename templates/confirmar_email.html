@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Confirmar e-mail | Precision Invest</title>
+    <title>Confirmar e-mail | INVEST</title>
 
     <style>
         * {
@@ -17,60 +17,161 @@
             display: flex;
             align-items: center;
             justify-content: center;
-            background: #151015;
-            font-family: Arial, sans-serif;
+            padding: 20px;
+            background:
+                radial-gradient(circle at top, #32102f 0%, #140b17 40%, #080808 100%);
+            font-family: 'Inter', Arial, sans-serif;
             color: white;
         }
 
         .container {
-            width: 90%;
-            max-width: 420px;
-            padding: 35px;
+            width: 100%;
+            max-width: 440px;
+            padding: 42px 35px;
             text-align: center;
-            background: #241c25;
-            border-radius: 16px;
-            border: 1px solid #553344;
+            background: #111;
+            border: 1px solid rgba(255, 43, 214, 0.35);
+            border-radius: 22px;
+            box-shadow:
+                0 0 20px rgba(255, 43, 214, 0.12),
+                0 0 45px rgba(160, 32, 240, 0.08);
+            animation: brilhoCard 3s ease-in-out infinite alternate;
+        }
+
+        .imagem-slogan {
+            width: 210px;
+            max-width: 100%;
+            height: auto;
+            display: block;
+            object-fit: contain;
+            margin: 0 auto 25px;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            animation: brilhoSlogan 2s ease-in-out infinite alternate;
         }
 
         h1 {
-            color: #f0a0c0;
+            color: #ff55dc;
+            font-size: 23px;
+            margin-bottom: 15px;
+            text-shadow: 0 0 10px rgba(255, 43, 214, 0.7);
         }
 
         p {
-            color: #ddd;
+            color: #d8d0dc;
             line-height: 1.6;
+            font-size: 14px;
         }
 
         button {
             width: 100%;
-            padding: 13px;
-            margin-top: 12px;
+            padding: 14px;
+            margin-top: 14px;
             border: none;
-            border-radius: 8px;
-            font-size: 16px;
+            border-radius: 10px;
+            font-size: 14px;
+            font-weight: bold;
+            letter-spacing: 0.5px;
             cursor: pointer;
+            transition: 0.3s ease;
         }
 
         .sim {
-            background: #a83268;
+            background: linear-gradient(90deg, #ff2bd6, #a020f0);
             color: white;
+            box-shadow: 0 0 15px rgba(255, 43, 214, 0.35);
+        }
+
+        .sim:hover {
+            transform: translateY(-2px);
+            box-shadow:
+                0 0 15px #ff2bd6,
+                0 0 28px rgba(160, 32, 240, 0.7);
         }
 
         .nao {
-            background: #443641;
-            color: white;
+            background: #1b1420;
+            color: #e7c9ed;
+            border: 1px solid rgba(160, 32, 240, 0.5);
         }
 
-        button:hover {
-            opacity: 0.85;
+        .nao:hover {
+            background: #29152e;
+            box-shadow: 0 0 15px rgba(160, 32, 240, 0.35);
+        }
+
+        #mensagem {
+            margin-top: 20px;
+            font-size: 13px;
+            overflow-wrap: anywhere;
+        }
+
+        .sucesso {
+            color: #ff70df;
+            text-shadow: 0 0 10px rgba(255, 43, 214, 0.6);
+        }
+
+        .erro {
+            color: #ff7777;
+        }
+
+        @keyframes brilhoSlogan {
+            from {
+                filter:
+                    drop-shadow(0 0 5px #ff2bd6)
+                    drop-shadow(0 0 10px #ff2bd6);
+            }
+            to {
+                filter:
+                    drop-shadow(0 0 12px #ff2bd6)
+                    drop-shadow(0 0 22px #a020f0)
+                    drop-shadow(0 0 32px #a020f0);
+            }
+        }
+
+        @keyframes brilhoCard {
+            from {
+                border-color: rgba(255, 43, 214, 0.3);
+                box-shadow:
+                    0 0 15px rgba(255, 43, 214, 0.1),
+                    0 0 30px rgba(160, 32, 240, 0.08);
+            }
+            to {
+                border-color: rgba(160, 32, 240, 0.7);
+                box-shadow:
+                    0 0 22px rgba(255, 43, 214, 0.2),
+                    0 0 45px rgba(160, 32, 240, 0.16);
+            }
+        }
+
+        .container.confirmado {
+            padding: 45px 30px;
+        }
+
+        .container.confirmado .imagem-slogan {
+            margin-bottom: 20px;
+        }
+
+        .container.confirmado h1 {
+            margin: 0;
+            font-size: 20px;
+            line-height: 1.5;
         }
     </style>
 </head>
 
 <body>
 
-<div class="container">
-    <h1>Precision Invest</h1>
+<div class="container" id="container">
+
+    <img
+        src="/static/images/Í%20Neon%20com%20Gráfico%20de%20Crescimento.png"
+        alt="Slogan INVEST"
+        class="imagem-slogan"
+    >
+
+    <h1>CONFIRMAÇÃO DE E-MAIL</h1>
 
     <p>
         Seu cadastro foi iniciado!
@@ -81,28 +182,34 @@
         para ativar sua conta?
     </p>
 
-    <button class="sim" onclick="confirmarEmail()">
-        Sim, confirmar e-mail
+    <button class="sim" id="botaoConfirmar" onclick="confirmarEmail()">
+        SIM, CONFIRMAR E-MAIL
     </button>
 
-    <button class="nao" onclick="recusar()">
-        Não
+    <button class="nao" id="botaoRecusar" onclick="recusar()">
+        NÃO
     </button>
 
-    <p id="mensagem"></p>
+    <p id="mensagem" role="status" aria-live="polite"></p>
+
 </div>
-
 
 <script>
     const token = {{ token | tojson }};
+    const container = document.getElementById("container");
+    const mensagem = document.getElementById("mensagem");
+    const botaoConfirmar = document.getElementById("botaoConfirmar");
+    const botaoRecusar = document.getElementById("botaoRecusar");
 
     async function confirmarEmail() {
-        const mensagem = document.getElementById("mensagem");
-
         if (!token) {
             mensagem.textContent = "Link de confirmação inválido.";
+            mensagem.className = "erro";
             return;
         }
+
+        botaoConfirmar.disabled = true;
+        botaoConfirmar.textContent = "CONFIRMANDO...";
 
         try {
             const resposta = await fetch("/confirmar-email", {
@@ -114,16 +221,41 @@
             });
 
             const dados = await resposta.json();
-            mensagem.textContent = dados.msg;
+
+            if (!resposta.ok) {
+                throw new Error(
+                    dados.msg ||
+                    dados.erro ||
+                    "Não foi possível confirmar seu e-mail."
+                );
+            }
+
+            container.classList.add("confirmado");
+
+            container.innerHTML = `
+                <img
+                    src="/static/images/Í%20Neon%20com%20Gráfico%20de%20Crescimento.png"
+                    alt="Slogan INVEST"
+                    class="imagem-slogan"
+                >
+
+                <h1> E-MAIL CONFIRMADO COM SUCESSO </h1>
+            `;
 
         } catch (erro) {
-            mensagem.textContent = "Não foi possível confirmar o e-mail.";
+            mensagem.textContent = erro.message;
+            mensagem.className = "erro";
+
+            botaoConfirmar.disabled = false;
+            botaoConfirmar.textContent = "SIM, CONFIRMAR E-MAIL";
         }
     }
 
     function recusar() {
-        document.getElementById("mensagem").textContent =
+        mensagem.textContent =
             "A confirmação não foi realizada. Sua conta permanece pendente.";
+
+        mensagem.className = "erro";
     }
 </script>
 
