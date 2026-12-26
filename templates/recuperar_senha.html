@@ -13,40 +13,6 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
     <style>
-
-        .icone {
-            background: transparent !important;
-            border: none !important;
-            box-shadow: none !important;
-            padding: 0;
-        }
-
-        .imagem-slogan {
-            width: 180px;
-            max-width: 100%;
-            height: auto;
-            object-fit: contain;
-            display: block;
-            margin: 0 auto;
-            background: transparent;
-            border: none;
-            box-shadow: none;
-            animation: brilhoSlogan 2s ease-in-out infinite alternate;
-        }
-
-        @keyframes brilhoSlogan {
-            from {
-                filter:
-                    drop-shadow(0 0 5px #ff2bd6)
-                    drop-shadow(0 0 10px #ff2bd6);
-            }
-            to {
-                filter:
-                    drop-shadow(0 0 12px #ff2bd6)
-                    drop-shadow(0 0 22px #a020f0)
-                    drop-shadow(0 0 32px #a020f0);
-            }
-        }
         * {
             margin: 0;
             padding: 0;
@@ -87,16 +53,39 @@
         }
 
         .icone {
-            width: 65px;
-            height: 65px;
-            margin: 0 auto 22px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            border-radius: 18px;
-            background: rgba(255, 22, 139, 0.12);
-            border: 1px solid rgba(255, 22, 139, 0.35);
-            font-size: 28px;
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding: 0;
+            margin-bottom: 22px;
+            text-align: center;
+        }
+
+        .imagem-slogan {
+            width: 180px;
+            max-width: 100%;
+            height: auto;
+            object-fit: contain;
+            display: block;
+            margin: 0 auto;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            animation: brilhoSlogan 2s ease-in-out infinite alternate;
+        }
+
+        @keyframes brilhoSlogan {
+            from {
+                filter:
+                    drop-shadow(0 0 5px #ff2bd6)
+                    drop-shadow(0 0 10px #ff2bd6);
+            }
+            to {
+                filter:
+                    drop-shadow(0 0 12px #ff2bd6)
+                    drop-shadow(0 0 22px #a020f0)
+                    drop-shadow(0 0 32px #a020f0);
+            }
         }
 
         h1 {
@@ -214,21 +203,25 @@
             }
         }
 
-        /* Tela de sucesso */
+        /* Tela de sucesso sem card */
 
         .container.sucesso-final {
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            min-height: 350px;
+
+            width: 100%;
+            max-width: none;
+            min-height: 100vh;
+            padding: 20px;
+
+            background: transparent;
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
+
             text-align: center;
-            background: #080808;
-            border: 1px solid rgba(255, 22, 139, 0.45);
-            box-shadow:
-                0 0 25px rgba(255, 22, 139, 0.25),
-                0 0 45px rgba(180, 0, 255, 0.15);
-            animation: brilhoCard 2s ease-in-out infinite alternate;
         }
 
         .logo-sucesso {
@@ -237,6 +230,10 @@
             height: auto;
             object-fit: contain;
             margin: 0 auto 28px;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+
             animation: brilhoImagem 2s ease-in-out infinite alternate;
         }
 
@@ -246,9 +243,12 @@
             font-weight: 800;
             line-height: 1.5;
             letter-spacing: 1.5px;
+
             text-shadow:
                 0 0 10px #ff168b,
                 0 0 25px #b000ff;
+
+            animation: brilhoTexto 2s ease-in-out infinite alternate;
         }
 
         @keyframes brilhoImagem {
@@ -261,26 +261,30 @@
             to {
                 filter:
                     drop-shadow(0 0 20px #ff168b)
-                    drop-shadow(0 0 35px #b000ff);
+                    drop-shadow(0 0 35px #b000ff)
+                    drop-shadow(0 0 45px #ff2bd6);
             }
         }
 
-        @keyframes brilhoCard {
+        @keyframes brilhoTexto {
             from {
-                box-shadow:
-                    0 0 15px rgba(255, 22, 139, 0.15);
+                text-shadow:
+                    0 0 5px #ff168b,
+                    0 0 12px #b000ff;
             }
 
             to {
-                box-shadow:
-                    0 0 30px rgba(255, 22, 139, 0.35),
-                    0 0 50px rgba(180, 0, 255, 0.2);
+                text-shadow:
+                    0 0 12px #ff168b,
+                    0 0 25px #b000ff,
+                    0 0 35px #ff2bd6;
             }
         }
 
         @media (prefers-reduced-motion: reduce) {
+            .imagem-slogan,
             .logo-sucesso,
-            .container.sucesso-final {
+            .texto-sucesso {
                 animation: none;
             }
         }
@@ -290,8 +294,6 @@
 <body>
 
     <main class="container" id="container">
-
-
 
         <div class="icone">
             <img
