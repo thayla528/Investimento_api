@@ -9,7 +9,6 @@
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
     <style>
@@ -40,16 +39,6 @@
             border: 1px solid #292029;
             border-radius: 22px;
             box-shadow: 0 0 35px rgba(255, 0, 128, 0.10);
-        }
-
-        .logo {
-            text-align: center;
-            font-size: 30px;
-            font-weight: 800;
-            letter-spacing: 5px;
-            color: #ff168b;
-            text-shadow: 0 0 12px rgba(255, 22, 139, 0.8);
-            margin-bottom: 35px;
         }
 
         .icone {
@@ -193,43 +182,55 @@
             color: #ff168b;
         }
 
-        @media (max-width: 480px) {
-            .container {
-                padding: 35px 23px;
-            }
-
-            h1 {
-                font-size: 21px;
-            }
-        }
-
         /* Tela de sucesso sem card */
 
-        .container.sucesso-final {
+        body.tela-sucesso {
+            padding: 0 !important;
+            min-height: 100vh;
+            width: 100%;
+            overflow: hidden;
             display: flex;
-            flex-direction: column;
             align-items: center;
             justify-content: center;
+            background:
+                radial-gradient(circle at top, #321026 0%, transparent 45%),
+                #080808;
+        }
 
-            width: 100%;
-            max-width: none;
-            min-height: 100vh;
-            padding: 20px;
+        body.tela-sucesso main.container,
+        body.tela-sucesso .container.sucesso-final {
+            all: unset !important;
 
-            background: transparent;
-            border: none;
-            border-radius: 0;
-            box-shadow: none;
+            width: 100% !important;
+            min-height: 100vh !important;
+            max-width: 100% !important;
 
-            text-align: center;
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: center !important;
+            justify-content: center !important;
+
+            padding: 20px !important;
+            margin: 0 !important;
+
+            background: transparent !important;
+            background-color: transparent !important;
+
+            border: none !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            outline: none !important;
+
+            text-align: center !important;
         }
 
         .logo-sucesso {
             display: block;
-            width: min(100%, 330px);
+            width: min(80%, 380px);
             height: auto;
             object-fit: contain;
             margin: 0 auto 28px;
+
             background: transparent;
             border: none;
             box-shadow: none;
@@ -239,10 +240,11 @@
 
         .texto-sucesso {
             color: #ff168b;
-            font-size: 18px;
+            font-size: clamp(17px, 4vw, 25px);
             font-weight: 800;
             line-height: 1.5;
             letter-spacing: 1.5px;
+            text-align: center;
 
             text-shadow:
                 0 0 10px #ff168b,
@@ -278,6 +280,16 @@
                     0 0 12px #ff168b,
                     0 0 25px #b000ff,
                     0 0 35px #ff2bd6;
+            }
+        }
+
+        @media (max-width: 480px) {
+            .container {
+                padding: 35px 23px;
+            }
+
+            h1 {
+                font-size: 21px;
             }
         }
 
@@ -448,8 +460,11 @@
                 }
 
                 // Senha redefinida com sucesso
+                document.body.classList.add("tela-sucesso");
+
                 container.classList.add("sucesso-final");
 
+                // Remove completamente o conteúdo do formulário
                 container.innerHTML = `
                     <img
                         class="logo-sucesso"
