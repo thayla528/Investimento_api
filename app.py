@@ -65,7 +65,15 @@ from models import (
     inicializar_banco
 )
 
+
+
 app = Flask(__name__)
+
+with app.app_context():
+    print("\nROTAS REGISTRADAS:")
+    for regra in app.url_map.iter_rules():
+        if "recuperar-senha" in regra.rule:
+            print(regra.rule, regra.methods)
 
 app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
 app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY')
@@ -152,6 +160,48 @@ Precision Invest
     mail.send(mensagem)
 
     app.logger.info("EMAIL DE VERIFICAÇÃO ENVIADO COM SUCESSO")
+
+def enviar_email_recuperacao_senha(usuario):
+    # Gera token seguro
+    token = secrets.token_urlsafe(32)
+
+    # Salva somente o hash
+    usuario.senha_token_hash = hashlib.sha256(
+        token.encode('utf-8')
+    ).hexdigest()
+
+    # Define validade de 30 minutos
+    usuario.senha_token_expira_em = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    )
+
+    # Monta o link
+    link = f"{API_URL}/recuperar-senha?token={token}"
+
+    # Monta o email
+    mensagem = Message(
+        subject="Recuperação de senha - Invest",
+        recipients=[usuario.email]
+    )
+
+    mensagem.body = f"""
+Olá, {usuario.nome}!
+
+Recebemos uma solicitação para recuperar sua senha no Invest.
+
+Para cadastrar uma nova senha, acesse:
+
+{link}
+
+Este link é válido por 30 minutos e só pode ser utilizado uma vez.
+
+Se você não solicitou esta recuperação, ignore este e-mail.
+
+Invest
+"""
+
+    mail.send(mensagem)
+
 def enviar_email_alteracao_senha(usuario):
     token = secrets.token_urlsafe(32)
 
@@ -306,6 +356,144 @@ def pagina_verificar_email():
         token=token
     )
 
+@app.route('/esqueci-senha', methods=['POST'])
+def esqueci_senha():
+    try:
+        dados = request.get_json(silent=True)
+
+        if not isinstance(dados, dict):
+            return jsonify({"msg": "Dados inválidos."}), 400
+
+        email = str(dados.get('email') or '').strip().lower()
+
+        if not email or len(email) > 100:
+            return jsonify({"msg": "Informe um e-mail válido."}), 400
+
+        usuario = db_session.execute(
+            select(Usuario).where(
+                Usuario.email == email
+            )
+        ).scalar_one_or_none()
+
+        # Não revela se o e-mail está cadastrado
+        if usuario and usuario.email_verificado:
+            enviar_email_recuperacao_senha(usuario)
+            db_session.commit()
+
+        return jsonify({
+            "msg": "Se o e-mail estiver cadastrado e verificado, você receberá as instruções de recuperação."
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao solicitar recuperação de senha")
+
+        return jsonify({
+            "msg": "Não foi possível processar a solicitação."
+        }), 500
+
+    finally:
+        db_session.remove()
+
+@app.route('/recuperar-senha', methods=['GET'])
+def pagina_recuperar_senha():
+    token = request.args.get('token', '').strip()
+
+    if not token:
+        return "Link de recuperação inválido.", 400
+
+    return render_template(
+        'recuperar_senha.html',
+        token=token
+    )
+
+
+@app.route('/recuperar-senha', methods=['PUT'])
+def confirmar_recuperacao_senha():
+    try:
+        dados = request.get_json(silent=True)
+
+        if not isinstance(dados, dict):
+            return jsonify({"msg": "Dados inválidos."}), 400
+
+        token = str(dados.get('token') or '').strip()
+        senha = dados.get('senha')
+        confirmar_senha = dados.get('confirmar_senha')
+
+        if not token:
+            return jsonify({"msg": "Token não informado."}), 400
+
+        if not isinstance(senha, str) or len(senha) < 8:
+            return jsonify({
+                "msg": "A senha deve ter pelo menos 8 caracteres."
+            }), 400
+
+        if len(senha) > 128:
+            return jsonify({
+                "msg": "A senha ultrapassa o tamanho permitido."
+            }), 400
+
+        if senha != confirmar_senha:
+            return jsonify({
+                "msg": "As senhas não coincidem."
+            }), 400
+
+        # Localiza o usuário pelo hash do token
+        token_hash = hashlib.sha256(
+            token.encode('utf-8')
+        ).hexdigest()
+
+        usuario = db_session.execute(
+            select(Usuario).where(
+                Usuario.senha_token_hash == token_hash
+            )
+        ).scalar_one_or_none()
+
+        if not usuario:
+            return jsonify({
+                "msg": "Link inválido ou já utilizado."
+            }), 400
+
+        # Verifica a validade do token
+        expiracao = usuario.senha_token_expira_em
+
+        if not expiracao:
+            return jsonify({
+                "msg": "Link expirado. Solicite uma nova recuperação."
+            }), 400
+
+        if expiracao.tzinfo is None:
+            expiracao = expiracao.replace(tzinfo=timezone.utc)
+
+        if expiracao < datetime.now(timezone.utc):
+            return jsonify({
+                "msg": "Link expirado. Solicite uma nova recuperação."
+            }), 400
+
+        # Atualiza a senha
+        usuario.set_senha_hash(senha)
+
+        # Invalida o token
+        usuario.senha_pendente_hash = None
+        usuario.senha_token_hash = None
+        usuario.senha_token_expira_em = None
+
+        db_session.commit()
+
+        return jsonify({
+            "msg": "Senha recuperada com sucesso!"
+        }), 200
+
+    except Exception:
+        db_session.rollback()
+        app.logger.exception("Erro ao recuperar senha")
+
+        return jsonify({
+            "msg": "Erro interno ao recuperar senha."
+        }), 500
+
+    finally:
+        db_session.remove()
 
 
 @app.route('/confirmar-email', methods=['POST'])
@@ -8514,7 +8702,11 @@ def gerenciar_notificacao(id_notificacao):
     return jsonify({"erro": "Método não permitido."}), 405
 
 
+print("\nROTAS REGISTRADAS NO RENDER:")
 
+for regra in app.url_map.iter_rules():
+    if "recuperar-senha" in regra.rule:
+        print(regra.rule, regra.methods)
 
 inicializar_banco()
 
