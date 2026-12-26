@@ -180,52 +180,73 @@
             }
         }
 
-        /* Tela final da INVEST */
+        /* Tela de sucesso */
 
-        body.tela-final {
-            display: block;
-            min-height: 100vh;
-            padding: 0;
-            background: #080808;
-            overflow: hidden;
-        }
-
-        #telaFinal {
+        .container.sucesso-final {
             display: flex;
-            width: 100%;
-            min-height: 100vh;
+            flex-direction: column;
             align-items: center;
             justify-content: center;
+            min-height: 350px;
+            text-align: center;
             background: #080808;
+            border: 1px solid rgba(255, 22, 139, 0.45);
+            box-shadow:
+                0 0 25px rgba(255, 22, 139, 0.25),
+                0 0 45px rgba(180, 0, 255, 0.15);
+            animation: brilhoCard 2s ease-in-out infinite alternate;
         }
 
-        #telaFinal img {
+        .logo-sucesso {
             display: block;
-            width: min(85vw, 550px);
+            width: min(100%, 330px);
             height: auto;
             object-fit: contain;
-            animation: brilhoSlogan 2s ease-in-out infinite alternate;
+            margin: 0 auto 28px;
+            animation: brilhoImagem 2s ease-in-out infinite alternate;
         }
 
-        @keyframes brilhoSlogan {
+        .texto-sucesso {
+            color: #ff168b;
+            font-size: 18px;
+            font-weight: 800;
+            line-height: 1.5;
+            letter-spacing: 1.5px;
+            text-shadow:
+                0 0 10px #ff168b,
+                0 0 25px #b000ff;
+        }
+
+        @keyframes brilhoImagem {
             from {
                 filter:
-                    drop-shadow(0 0 8px #FF00A8)
-                    drop-shadow(0 0 15px #D900FF);
-                transform: scale(0.98);
+                    drop-shadow(0 0 8px #ff168b)
+                    drop-shadow(0 0 12px #b000ff);
             }
 
             to {
                 filter:
-                    drop-shadow(0 0 20px #FF00A8)
-                    drop-shadow(0 0 40px #D900FF)
-                    drop-shadow(0 0 60px rgba(255, 0, 168, 0.5));
-                transform: scale(1.02);
+                    drop-shadow(0 0 20px #ff168b)
+                    drop-shadow(0 0 35px #b000ff);
+            }
+        }
+
+        @keyframes brilhoCard {
+            from {
+                box-shadow:
+                    0 0 15px rgba(255, 22, 139, 0.15);
+            }
+
+            to {
+                box-shadow:
+                    0 0 30px rgba(255, 22, 139, 0.35),
+                    0 0 50px rgba(180, 0, 255, 0.2);
             }
         }
 
         @media (prefers-reduced-motion: reduce) {
-            #telaFinal img {
+            .logo-sucesso,
+            .container.sucesso-final {
                 animation: none;
             }
         }
@@ -234,7 +255,7 @@
 
 <body>
 
-    <main class="container">
+    <main class="container" id="container">
 
         <div class="logo">INVEST</div>
 
@@ -294,6 +315,7 @@
         const formulario = document.getElementById("formRecuperacao");
         const mensagem = document.getElementById("mensagem");
         const botao = document.getElementById("botao");
+        const container = document.getElementById("container");
 
         const parametros = new URLSearchParams(window.location.search);
         const token = parametros.get("token");
@@ -323,7 +345,10 @@
             const confirmarSenha = document.getElementById("confirmarSenha").value;
 
             if (!token) {
-                mostrarMensagem("Token de recuperação não encontrado.", "erro");
+                mostrarMensagem(
+                    "Token de recuperação não encontrado.",
+                    "erro"
+                );
                 return;
             }
 
@@ -344,7 +369,10 @@
             }
 
             if (senha !== confirmarSenha) {
-                mostrarMensagem("As senhas não são iguais.", "erro");
+                mostrarMensagem(
+                    "As senhas não são iguais.",
+                    "erro"
+                );
                 return;
             }
 
@@ -377,18 +405,19 @@
                     );
                 }
 
-                // Senha alterada: exibe somente o logotipo
-                formulario.reset();
+                // Senha redefinida com sucesso
+                container.classList.add("sucesso-final");
 
-                document.body.className = "tela-final";
+                container.innerHTML = `
+                    <img
+                        class="logo-sucesso"
+                        src="/static/images/Í%20Neon%20com%20Gráfico%20de%20Crescimento.png"
+                        alt="INVEST"
+                    >
 
-                document.body.innerHTML = `
-                    <main id="telaFinal">
-                        <img
-                            src="/static/images/Í%20Neon%20com%20Gráfico%20de%20Crescimento.png"
-                            alt="INVEST — Planeje, invista e conquiste"
-                        >
-                    </main>
+                    <h2 class="texto-sucesso">
+                        SENHA REDEFINIDA COM SUCESSO
+                    </h2>
                 `;
 
             } catch (erro) {
