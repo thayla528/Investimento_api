@@ -1,12 +1,352 @@
-formulario.reset();
 
-mostrarMensagem(
-    resultado.msg || "Senha alterada com sucesso! Você já pode entrar na sua conta.",
-    "sucesso"
-);
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-botao.textContent = "SENHA ALTERADA";
+    <title>Recuperar senha | INVEST</title>
 
-formulario.querySelectorAll("input").forEach(campo => {
-    campo.disabled = true;
-});
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Inter', sans-serif;
+        }
+
+        body {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background:
+                radial-gradient(circle at top, #321026 0%, transparent 45%),
+                #080808;
+            padding: 20px;
+            color: #fff;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 440px;
+            padding: 42px 35px;
+            background: #111;
+            border: 1px solid #292029;
+            border-radius: 22px;
+            box-shadow: 0 0 35px rgba(255, 0, 128, 0.10);
+        }
+
+        .logo {
+            text-align: center;
+            font-size: 30px;
+            font-weight: 800;
+            letter-spacing: 5px;
+            color: #ff168b;
+            text-shadow: 0 0 12px rgba(255, 22, 139, 0.8);
+            margin-bottom: 35px;
+        }
+
+        .icone {
+            width: 65px;
+            height: 65px;
+            margin: 0 auto 22px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 18px;
+            background: rgba(255, 22, 139, 0.12);
+            border: 1px solid rgba(255, 22, 139, 0.35);
+            font-size: 28px;
+        }
+
+        h1 {
+            text-align: center;
+            font-size: 24px;
+            margin-bottom: 12px;
+        }
+
+        .descricao {
+            color: #999;
+            text-align: center;
+            font-size: 13px;
+            line-height: 1.7;
+            margin-bottom: 30px;
+        }
+
+        .campo {
+            margin-bottom: 20px;
+        }
+
+        label {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 9px;
+            color: #ddd;
+        }
+
+        input {
+            width: 100%;
+            padding: 15px;
+            background: #1a1a1a;
+            border: 1px solid #353535;
+            border-radius: 10px;
+            color: #fff;
+            font-size: 14px;
+            outline: none;
+            transition: 0.3s;
+        }
+
+        input:focus {
+            border-color: #ff168b;
+            box-shadow: 0 0 12px rgba(255, 22, 139, 0.2);
+        }
+
+        button {
+            width: 100%;
+            padding: 16px;
+            margin-top: 10px;
+            border: none;
+            border-radius: 10px;
+            background: #ff168b;
+            color: white;
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+            transition: 0.3s;
+            box-shadow: 0 0 15px rgba(255, 22, 139, 0.25);
+        }
+
+        button:hover {
+            background: #ff45a4;
+            box-shadow: 0 0 25px rgba(255, 22, 139, 0.6);
+            transform: translateY(-2px);
+        }
+
+        button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        #mensagem {
+            display: none;
+            margin-top: 20px;
+            padding: 13px;
+            border-radius: 9px;
+            font-size: 13px;
+            text-align: center;
+            line-height: 1.5;
+        }
+
+        .sucesso {
+            display: block !important;
+            color: #8df5b0;
+            background: rgba(40, 180, 90, 0.12);
+            border: 1px solid rgba(40, 180, 90, 0.3);
+        }
+
+        .erro {
+            display: block !important;
+            color: #ff7a9a;
+            background: rgba(255, 30, 90, 0.10);
+            border: 1px solid rgba(255, 30, 90, 0.3);
+        }
+
+        .rodape {
+            text-align: center;
+            margin-top: 28px;
+            color: #777;
+            font-size: 12px;
+        }
+
+        .rodape span {
+            color: #ff168b;
+        }
+
+        @media (max-width: 480px) {
+            .container {
+                padding: 35px 23px;
+            }
+
+            h1 {
+                font-size: 21px;
+            }
+        }
+
+
+    </style>
+</head>
+
+<body>
+
+    <main class="container">
+
+        <div class="logo">INVEST</div>
+
+        <div class="icone">🔐</div>
+
+        <h1>Redefinir senha</h1>
+
+        <p class="descricao">
+            Crie uma nova senha para sua conta.
+            Escolha uma senha segura para continuar utilizando
+            a plataforma INVEST.
+        </p>
+
+        <form id="formRecuperacao">
+
+            <div class="campo">
+                <label for="senha">Nova senha</label>
+                <input
+                    type="password"
+                    id="senha"
+                    placeholder="Digite sua nova senha"
+                    minlength="8"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    required
+                >
+            </div>
+
+            <div class="campo">
+                <label for="confirmarSenha">Confirmar nova senha</label>
+                <input
+                    type="password"
+                    id="confirmarSenha"
+                    placeholder="Digite novamente sua senha"
+                    minlength="8"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    required
+                >
+            </div>
+
+            <button type="submit" id="botao">
+                ALTERAR SENHA
+            </button>
+
+            <div id="mensagem" role="status" aria-live="polite"></div>
+
+        </form>
+
+        <div class="rodape">
+            Plataforma financeira <span>INVEST</span>
+        </div>
+
+    </main>
+
+    <script>
+        const formulario = document.getElementById("formRecuperacao");
+        const mensagem = document.getElementById("mensagem");
+        const botao = document.getElementById("botao");
+
+        const parametros = new URLSearchParams(window.location.search);
+        const token = parametros.get("token");
+
+        function mostrarMensagem(texto, tipo) {
+            mensagem.textContent = texto;
+            mensagem.className = tipo;
+        }
+
+        if (!token) {
+            formulario.querySelectorAll("input, button").forEach(campo => {
+                campo.disabled = true;
+            });
+
+            mostrarMensagem(
+                "Link inválido. Solicite uma nova recuperação de senha.",
+                "erro"
+            );
+        }
+
+        formulario.addEventListener("submit", async function(event) {
+            event.preventDefault();
+
+            const senha = document.getElementById("senha").value;
+            const confirmarSenha = document.getElementById("confirmarSenha").value;
+
+            if (!token) {
+                mostrarMensagem("Token de recuperação não encontrado.", "erro");
+                return;
+            }
+
+            if (senha.length < 8) {
+                mostrarMensagem(
+                    "A senha precisa ter pelo menos 8 caracteres.",
+                    "erro"
+                );
+                return;
+            }
+
+            if (senha.length > 128) {
+                mostrarMensagem("A senha ultrapassa o limite permitido.", "erro");
+                return;
+            }
+
+            if (senha !== confirmarSenha) {
+                mostrarMensagem("As senhas não são iguais.", "erro");
+                return;
+            }
+
+            botao.disabled = true;
+            botao.textContent = "PROCESSANDO...";
+
+            mensagem.className = "";
+            mensagem.textContent = "";
+
+            try {
+                const resposta = await fetch("/recuperar-senha", {
+                    method: "PUT",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        token: token,
+                        senha: senha,
+                        confirmar_senha: confirmarSenha
+                    })
+                });
+
+                const resultado = await resposta.json();
+
+                if (!resposta.ok) {
+                    throw new Error(
+                        resultado.msg || resultado.erro ||
+                        "Não foi possível alterar sua senha."
+                    );
+                }
+
+                formulario.reset();
+
+                mostrarMensagem(
+                    resultado.msg || "Senha alterada com sucesso! Você já pode entrar na sua conta.",
+                    "sucesso"
+                );
+
+                botao.textContent = "SENHA ALTERADA";
+                
+                formulario.querySelectorAll("input").forEach(campo => {
+                    campo.disabled = true;
+                });
+
+            } catch (erro) {
+                mostrarMensagem(
+                    erro.message || "Erro ao conectar com o servidor.",
+                    "erro"
+                );
+
+                botao.disabled = false;
+                botao.textContent = "ALTERAR SENHA";
+            }
+        });
+    </script>
+
+</body>
+</html>
