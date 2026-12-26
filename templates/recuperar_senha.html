@@ -123,7 +123,7 @@
             box-shadow: 0 0 15px rgba(255, 22, 139, 0.25);
         }
 
-        button:hover {
+        button:hover:not(:disabled) {
             background: #ff45a4;
             box-shadow: 0 0 25px rgba(255, 22, 139, 0.6);
             transform: translateY(-2px);
@@ -180,7 +180,55 @@
             }
         }
 
+        /* Tela final da INVEST */
 
+        body.tela-final {
+            display: block;
+            min-height: 100vh;
+            padding: 0;
+            background: #080808;
+            overflow: hidden;
+        }
+
+        #telaFinal {
+            display: flex;
+            width: 100%;
+            min-height: 100vh;
+            align-items: center;
+            justify-content: center;
+            background: #080808;
+        }
+
+        #telaFinal img {
+            display: block;
+            width: min(85vw, 550px);
+            height: auto;
+            object-fit: contain;
+            animation: brilhoSlogan 2s ease-in-out infinite alternate;
+        }
+
+        @keyframes brilhoSlogan {
+            from {
+                filter:
+                    drop-shadow(0 0 8px #FF00A8)
+                    drop-shadow(0 0 15px #D900FF);
+                transform: scale(0.98);
+            }
+
+            to {
+                filter:
+                    drop-shadow(0 0 20px #FF00A8)
+                    drop-shadow(0 0 40px #D900FF)
+                    drop-shadow(0 0 60px rgba(255, 0, 168, 0.5));
+                transform: scale(1.02);
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            #telaFinal img {
+                animation: none;
+            }
+        }
     </style>
 </head>
 
@@ -255,6 +303,7 @@
             mensagem.className = tipo;
         }
 
+        // Verifica se existe token
         if (!token) {
             formulario.querySelectorAll("input, button").forEach(campo => {
                 campo.disabled = true;
@@ -266,6 +315,7 @@
             );
         }
 
+        // Envia a nova senha
         formulario.addEventListener("submit", async function(event) {
             event.preventDefault();
 
@@ -286,7 +336,10 @@
             }
 
             if (senha.length > 128) {
-                mostrarMensagem("A senha ultrapassa o limite permitido.", "erro");
+                mostrarMensagem(
+                    "A senha ultrapassa o limite permitido.",
+                    "erro"
+                );
                 return;
             }
 
@@ -318,23 +371,25 @@
 
                 if (!resposta.ok) {
                     throw new Error(
-                        resultado.msg || resultado.erro ||
+                        resultado.msg ||
+                        resultado.erro ||
                         "Não foi possível alterar sua senha."
                     );
                 }
 
+                // Senha alterada: exibe somente o logotipo
                 formulario.reset();
 
-                mostrarMensagem(
-                    resultado.msg || "Senha alterada com sucesso! Você já pode entrar na sua conta.",
-                    "sucesso"
-                );
+                document.body.className = "tela-final";
 
-                botao.textContent = "SENHA ALTERADA";
-                
-                formulario.querySelectorAll("input").forEach(campo => {
-                    campo.disabled = true;
-                });
+                document.body.innerHTML = `
+                    <main id="telaFinal">
+                        <img
+                            src="/static/images/Í%20Neon%20com%20Gráfico%20de%20Crescimento.png"
+                            alt="INVEST — Planeje, invista e conquiste"
+                        >
+                    </main>
+                `;
 
             } catch (erro) {
                 mostrarMensagem(
