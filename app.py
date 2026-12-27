@@ -1068,10 +1068,6 @@ def obter_preco_atual(ticker):
         return None
 
 
-
-import math
-
-
 def buscar_dados_empresa_yf(ticker):
     try:
         if not isinstance(ticker, str):
@@ -1154,12 +1150,6 @@ def buscar_dados_empresa_yf(ticker):
             ticker
         )
         return None
-
-
-
-
-import math
-
 
 def gerar_relatorio_automatico(dados):
     try:
@@ -1387,8 +1377,6 @@ def api_empresa():
         }), 500
 
 
-
-
 @app.route('/empresa/<string:ticker>', methods=['PUT', 'DELETE'])
 @jwt_required()
 @admin_required
@@ -1520,9 +1508,6 @@ def gerenciar_empresa(ticker):
         return jsonify({
             "erro": "Erro interno ao gerenciar empresa."
         }), 500
-
-
-
 
 @app.route('/investimentos_acoes', methods=['GET', 'POST'])
 @jwt_required()
@@ -1840,8 +1825,6 @@ def api_investimentos_acoes():
             "erro": "Erro interno ao listar investimentos em ações."
         }), 500
 
-
-
 @app.route('/investimentos_acoes/<int:id_investimento_acao>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def gerenciar_investimento_acao(id_investimento_acao):
@@ -2038,8 +2021,6 @@ def gerenciar_investimento_acao(id_investimento_acao):
         return jsonify({
             "erro": "Erro interno ao gerenciar investimento em ações."
         }), 500
-
-
 
 import math
 
